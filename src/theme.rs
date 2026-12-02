@@ -35,6 +35,22 @@ impl Default for Palette {
     }
 }
 
+impl Palette {
+    /// Esquema grafito (gris neutro, como el acento "Grafito" de macOS), usado en Mac en lugar del Themer.
+    pub fn graphite() -> Self {
+        Self {
+            base: [30.0, 30.0, 32.0],
+            bg_alpha: 1.0,
+            fg: [228.0, 228.0, 230.0],
+            accent: [152.0, 152.0, 157.0],
+            accent2: [178.0, 178.0, 183.0],
+            hover: [52.0, 52.0, 55.0],
+            border: [74.0, 74.0, 78.0],
+            radius: 6,
+        }
+    }
+}
+
 fn mix(a: Rgbf, b: Rgbf, t: f32) -> Rgbf {
     [
         a[0] + (b[0] - a[0]) * t,
@@ -169,8 +185,11 @@ fn parse_rgba(s: &str) -> Option<(Rgbf, f32)> {
     (n.len() >= 3).then(|| ([n[0], n[1], n[2]], *n.get(3).unwrap_or(&1.0)))
 }
 
-/// Lee el tema activo; `None` si no hay Themer (otra máquina).
+/// Lee el tema activo; `None` si no hay Themer (otra máquina). En macOS, siempre el esquema grafito.
 pub fn load() -> Option<Palette> {
+    if cfg!(target_os = "macos") {
+        return Some(Palette::graphite());
+    }
     let css = std::fs::read_to_string(themer_dir().join("colors.css")).ok()?;
     let mut colors: HashMap<String, (Rgbf, f32)> = HashMap::new();
     for line in css.lines() {
