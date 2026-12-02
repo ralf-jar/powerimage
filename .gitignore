@@ -1,0 +1,12 @@
+# Compilación de Rust
+/target
+
+# Salidas de las pruebas y archivos temporales
+*.tmp
+*.swp
+*~
+
+# Editores / sistema
+.idea/
+.vscode/
+.DS_Store

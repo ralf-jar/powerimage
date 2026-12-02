@@ -1,0 +1,111 @@
+//! Preferencias que sobreviven entre sesiones: marcas de agua y fuentes rápidas.
+//! Viven en ~/.local/share/powerimage/ (no en ~/.config, que es un repo de git).
+
+use std::path::{Path, PathBuf};
+
+pub struct Settings {
+    /// Copias propias de las imágenes de marca de agua.
+    pub watermarks: Vec<PathBuf>,
+    /// Familias de fuente favoritas.
+    pub fonts: Vec<String>,
+    /// Carpeta del explorador de imágenes.
+    pub browse_dir: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { watermarks: vec![], fonts: vec![], browse_dir: None }
+    }
+}
+
+fn data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/share"))
+}
+
+pub fn dir() -> PathBuf {
+    data_home().join("powerimage")
+}
+
+/// Carpeta del nombre anterior (Frogpaint); se mueve a la nueva la primera vez.
+fn old_dir() -> PathBuf {
+    data_home().join("frogpaint")
+}
+
+fn file() -> PathBuf {
+    dir().join("settings.json")
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let migrated = !dir().exists() && old_dir().is_dir() && std::fs::rename(old_dir(), dir()).is_ok();
+        let mut s = Self::default();
+        let Ok(txt) = std::fs::read_to_string(file()) else { return s };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else { return s };
+        if let Some(a) = v["watermarks"].as_array() {
+            let (old, new) = (old_dir(), dir());
+            s.watermarks = a
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(PathBuf::from)
+                .map(|p| p.strip_prefix(&old).map(|rest| new.join(rest)).unwrap_or(p))
+                .filter(|p| p.exists())
+                .collect();
+        }
+        if let Some(a) = v["fonts"].as_array() {
+            s.fonts = a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect();
+        }
+        s.browse_dir = v["browse_dir"].as_str().map(PathBuf::from).filter(|p| p.is_dir());
+        if migrated {
+            s.save();
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let v = serde_json::json!({
+            "watermarks": self.watermarks.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            "fonts": self.fonts,
+            "browse_dir": self.browse_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        });
+        let _ = std::fs::create_dir_all(dir());
+        // Archivo temporal + rename: nunca queda a medias.
+        let tmp = file().with_extension("json.tmp");
+        if std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, file());
+        }
+    }
+
+    /// Guarda una copia PNG de la imagen y la agrega a la lista.
+    pub fn add_watermark(&mut self, src: &Path) -> Result<PathBuf, String> {
+        let img = image::open(src).map_err(|e| format!("No se pudo abrir: {e}"))?.to_rgba8();
+        let wm_dir = dir().join("watermarks");
+        std::fs::create_dir_all(&wm_dir).map_err(|e| e.to_string())?;
+        let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "marca".into());
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let dest = wm_dir.join(format!("{stem}-{stamp}.png"));
+        img.save(&dest).map_err(|e| e.to_string())?;
+        self.watermarks.push(dest.clone());
+        self.save();
+        Ok(dest)
+    }
+
+    pub fn remove_watermark(&mut self, p: &Path) {
+        self.watermarks.retain(|x| x != p);
+        if p.starts_with(dir()) {
+            let _ = std::fs::remove_file(p);
+        }
+        self.save();
+    }
+
+    pub fn toggle_font(&mut self, family: &str) {
+        if let Some(i) = self.fonts.iter().position(|f| f == family) {
+            self.fonts.remove(i);
+        } else {
+            self.fonts.push(family.to_string());
+        }
+        self.save();
+    }
+}

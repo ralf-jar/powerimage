@@ -1,0 +1,16 @@
+[package]
+name = "powerimage"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "ff-powerimage"
+path = "src/main.rs"
+
+[dependencies]
+ab_glyph = "0.2.32"
+eframe = "0.38.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+resvg = "0.50.0"
+rfd = "0.18.0"
+serde_json = "1.0.154"
