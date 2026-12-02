@@ -10,11 +10,13 @@ pub struct Settings {
     pub fonts: Vec<String>,
     /// Carpeta del explorador de imágenes.
     pub browse_dir: Option<PathBuf>,
+    /// Pixeles por pulgada para el tamaño de impresión (cm) y el PDF.
+    pub dpi: f32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { watermarks: vec![], fonts: vec![], browse_dir: None }
+        Self { watermarks: vec![], fonts: vec![], browse_dir: None, dpi: 300.0 }
     }
 }
 
@@ -58,6 +60,9 @@ impl Settings {
             s.fonts = a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect();
         }
         s.browse_dir = v["browse_dir"].as_str().map(PathBuf::from).filter(|p| p.is_dir());
+        if let Some(d) = v["dpi"].as_f64() {
+            s.dpi = (d as f32).clamp(10.0, 2400.0);
+        }
         if migrated {
             s.save();
         }
@@ -69,6 +74,7 @@ impl Settings {
             "watermarks": self.watermarks.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
             "fonts": self.fonts,
             "browse_dir": self.browse_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "dpi": self.dpi,
         });
         let _ = std::fs::create_dir_all(dir());
         // Archivo temporal + rename: nunca queda a medias.

@@ -2654,6 +2654,8 @@ dependencies = [
  "ab_glyph",
  "eframe",
  "image",
+ "miniz_oxide 0.8.9",
+ "pollster",
  "resvg",
  "rfd",
  "serde_json",

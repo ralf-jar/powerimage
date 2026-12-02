@@ -2,6 +2,7 @@ mod browser;
 mod clip;
 mod doc;
 mod icons;
+mod pdf;
 mod settings;
 mod text;
 mod theme;
@@ -91,6 +92,18 @@ const HANDLES: [(f32, f32); 8] = [
     (0.0, 1.0),
     (0.0, 0.5),
 ];
+
+type DialogDone = Box<dyn FnOnce(&mut App) + Send>;
+
+const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+
+fn px_to_cm(px: u32, dpi: f32) -> f32 {
+    px as f32 / dpi.max(1.0) * 2.54
+}
+
+fn cm_to_px(cm: f32, dpi: f32) -> u32 {
+    (cm / 2.54 * dpi).round().clamp(1.0, 16384.0) as u32
+}
 
 fn c32(c: Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
@@ -188,6 +201,7 @@ struct App {
     text_color: Color32,
     text_style: TextStyle,
     show_objects: bool,
+    show_filters: bool,
     erase_pick: bool,
     clone_src: Option<Pos2>,
     clone_offset: Option<Vec2>,
@@ -216,11 +230,15 @@ struct App {
     zoom: f32,
     pan: Vec2,
     fit_pending: bool,
+    /// El usuario fijó el tamaño del lienzo: la primera imagen se acomoda en él en vez de definirlo.
+    canvas_manual: bool,
     view_rect: Rect,
 
     tex: HashMap<u64, (u64, egui::TextureHandle, Rect)>,
     checker: Option<egui::TextureHandle>,
     pasting: Option<mpsc::Receiver<Result<Vec<image::RgbaImage>, String>>>,
+    /// Diálogo de archivos abierto en otro hilo: al elegir, manda lo que hay que hacer con el resultado.
+    dialog: Option<mpsc::Receiver<DialogDone>>,
     /// Escalado con IA en curso: objeto + resultado.
     upscaling: Option<(u64, mpsc::Receiver<Result<image::RgbaImage, String>>)>,
     upscale_factor: u32,
@@ -266,6 +284,7 @@ impl App {
             text_color: Color32::WHITE,
             text_style: TextStyle::default(),
             show_objects: false,
+            show_filters: false,
             erase_pick: false,
             clone_src: None,
             clone_offset: None,
@@ -289,10 +308,12 @@ impl App {
             zoom: 1.0,
             pan: Vec2::ZERO,
             fit_pending: true,
+            canvas_manual: false,
             view_rect: Rect::NOTHING,
             tex: HashMap::new(),
             checker: None,
             pasting: None,
+            dialog: None,
             upscaling: None,
             upscale_factor: 2,
             settings: settings::Settings::load(),
@@ -691,7 +712,8 @@ impl App {
     fn add_image(&mut self, img: image::RgbaImage) {
         let (iw, ih) = img.dimensions();
         self.snapshot();
-        let first = self.doc.objects.is_empty();
+        let empty = self.doc.objects.is_empty();
+        let first = empty && !self.canvas_manual;
         let (cw, ch) = if first {
             (iw as f32, ih as f32)
         } else {
@@ -721,6 +743,8 @@ impl App {
         self.crop = None;
         self.status = if first {
             format!("Imagen de {iw}×{ih} px · el lienzo toma su tamaño")
+        } else if empty {
+            format!("Imagen de {iw}×{ih} px acomodada en el lienzo de {}×{} px", self.doc.w, self.doc.h)
         } else if scale < 1.0 {
             format!(
                 "Capa de {iw}×{ih} px reducida al {:.0} % para caber en el lienzo",
@@ -734,6 +758,7 @@ impl App {
     fn new_doc(&mut self) {
         self.snapshot();
         self.doc = Doc::default();
+        self.canvas_manual = false;
         self.selected = None;
         self.path = None;
         self.fit_pending = true;
@@ -767,6 +792,54 @@ impl App {
         });
         self.pasting = Some(rx);
         self.status = "Pegando…".into();
+    }
+
+    /// Abre un diálogo de archivos sin congelar la ventana: `ask` corre en otro hilo (si corriera
+    /// en este, la ventana dejaría de responder y Hyprland avisaría que la app no responde) y
+    /// `done` se aplica en el siguiente cuadro. Un solo diálogo a la vez.
+    fn run_dialog<T: Send + 'static>(
+        &mut self,
+        ctx: &egui::Context,
+        ask: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = ask();
+            let _ = tx.send(Box::new(move |app: &mut App| done(app, r)) as DialogDone);
+            ctx.request_repaint();
+        });
+        self.dialog = Some(rx);
+    }
+
+    fn poll_dialog(&mut self) {
+        let Some(rx) = &self.dialog else { return };
+        match rx.try_recv() {
+            Ok(done) => {
+                self.dialog = None;
+                done(self);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.dialog = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn pick_images(ctx: &egui::Context, app: &mut App, done: impl FnOnce(&mut App, Vec<PathBuf>) + Send + 'static) {
+        app.run_dialog(
+            ctx,
+            || {
+                pollster::block_on(rfd::AsyncFileDialog::new().add_filter("Imágenes", &IMAGE_EXTS).pick_files())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| h.path().to_path_buf())
+                    .collect()
+            },
+            done,
+        );
     }
 
     fn poll_paste(&mut self) {
@@ -893,7 +966,13 @@ impl App {
     }
 
     fn save_to(&mut self, p: PathBuf) {
-        match self.doc.export().save(&p) {
+        let pdf = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let res = if pdf {
+            pdf::write(&p, &self.doc.export(), self.settings.dpi).map_err(|e| e.to_string())
+        } else {
+            self.doc.export().save(&p).map_err(|e| e.to_string())
+        };
+        match res {
             Ok(()) => {
                 self.status = format!("Guardado: {}", p.display());
                 self.path = Some(p);
@@ -903,29 +982,70 @@ impl App {
         }
     }
 
-    fn save(&mut self, ask: bool) {
-        match (self.path.clone(), ask) {
-            (Some(p), false) => self.save_to(p),
-            _ => {
+    fn save(&mut self, ctx: &egui::Context, ask: bool) {
+        if let (Some(p), false) = (self.path.clone(), ask) {
+            self.save_to(p);
+            return;
+        }
+        self.run_dialog(
+            ctx,
+            || {
                 let dir = std::process::Command::new("xdg-user-dir")
                     .arg("PICTURES")
                     .output()
                     .ok()
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-                let mut d = rfd::FileDialog::new()
+                let mut d = rfd::AsyncFileDialog::new()
                     .add_filter("PNG", &["png"])
+                    .add_filter("PDF (tamaño de impresión)", &["pdf"])
                     .set_file_name("imagen.png");
                 if let Some(dir) = dir {
                     d = d.set_directory(dir);
                 }
-                if let Some(mut p) = d.save_file() {
+                pollster::block_on(d.save_file()).map(|h| h.path().to_path_buf())
+            },
+            |app, p| {
+                if let Some(mut p) = p {
                     if p.extension().is_none() {
                         p.set_extension("png");
                     }
-                    self.save_to(p);
+                    app.save_to(p);
                 }
-            }
-        }
+            },
+        );
+    }
+
+    /// PDF al tamaño de impresión de la tarjeta Lienzo (siempre .pdf, sin depender del nombre).
+    fn export_pdf(&mut self, ctx: &egui::Context) {
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| format!("{}.pdf", s.to_string_lossy()))
+            .unwrap_or_else(|| "imagen.pdf".into());
+        self.run_dialog(
+            ctx,
+            move || {
+                let dir = std::process::Command::new("xdg-user-dir")
+                    .arg("DOCUMENTS")
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                let mut d = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name);
+                if let Some(dir) = dir {
+                    d = d.set_directory(dir);
+                }
+                pollster::block_on(d.save_file()).map(|h| h.path().to_path_buf())
+            },
+            |app, p| {
+                let Some(p) = p.map(|p| p.with_extension("pdf")) else { return };
+                let (w, h) = (px_to_cm(app.doc.w, app.settings.dpi), px_to_cm(app.doc.h, app.settings.dpi));
+                app.status = match pdf::write(&p, &app.doc.export(), app.settings.dpi) {
+                    Ok(()) => format!("PDF de {w:.2} × {h:.2} cm: {}", p.display()),
+                    Err(e) => format!("No se pudo exportar el PDF: {e}"),
+                };
+            },
+        );
     }
 
     fn remove_background(&mut self) {
@@ -1209,8 +1329,8 @@ impl App {
         match act {
             Some("redo") => self.redo(),
             Some("undo") => self.undo(),
-            Some("save") => self.save(false),
-            Some("save-as") => self.save(true),
+            Some("save") => self.save(ctx, false),
+            Some("save-as") => self.save(ctx, true),
             Some("fit") => self.fit(),
             Some("delete") => self.delete_selected(),
             Some("copy-format") => {
@@ -2443,7 +2563,10 @@ impl App {
                     }
                 }
             }
-            Drag::Canvas { .. } => self.status = format!("Lienzo {}×{}", self.doc.w, self.doc.h),
+            Drag::Canvas { .. } => {
+                self.canvas_manual = true;
+                self.status = format!("Lienzo {}×{}", self.doc.w, self.doc.h);
+            }
             _ => {}
         }
     }
@@ -2498,6 +2621,7 @@ impl App {
             }
         });
         let mut toggle_objects = false;
+        let mut toggle_filters = false;
         let mut toggle_browser = false;
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             ui.add_space(4.0);
@@ -2512,6 +2636,10 @@ impl App {
             {
                 toggle_objects = true;
             }
+            let tip = if self.show_filters { "Ocultar los filtros" } else { "Mostrar los filtros" };
+            if icons.button(ui, "filters", self.show_filters, true, tip, &pal).clicked() {
+                toggle_filters = true;
+            }
             let tip = if self.browser.visible { "Ocultar el explorador de imágenes" } else { "Explorador de imágenes de una carpeta" };
             if icons.button(ui, "folder-pictures", self.browser.visible, true, tip, &pal).clicked() {
                 toggle_browser = true;
@@ -2522,6 +2650,9 @@ impl App {
         }
         if toggle_objects {
             self.show_objects = !self.show_objects;
+        }
+        if toggle_filters {
+            self.show_filters = !self.show_filters;
         }
         if let Some(t) = pick {
             self.set_tool(t);
@@ -2577,12 +2708,13 @@ impl App {
                     "Guardar PNG (Ctrl+S · Ctrl+Shift+S: guardar como)",
                     true,
                 ),
+                ("pdf", "Exportar PDF al tamaño de impresión (cm y resolución en la tarjeta Lienzo)", true),
             ] {
                 if icons.button(ui, name, false, en, tip, &pal).clicked() {
                     act = Some(name);
                 }
             }
-            ui.add_space(8.0);
+            ui.add_space(16.0);
             if icons
                 .button(
                     ui,
@@ -2609,14 +2741,14 @@ impl App {
             {
                 act = Some("copy");
             }
-            ui.add_space(8.0);
+            ui.add_space(16.0);
             if icons
                 .button(ui, "watermark", self.show_watermarks, true, "Marcas de agua guardadas", &pal)
                 .clicked()
             {
                 act = Some("watermarks");
             }
-            ui.add_space(8.0);
+            ui.add_space(16.0);
             if icons
                 .button(
                     ui,
@@ -2664,17 +2796,13 @@ impl App {
         });
         match act {
             Some("new") => self.new_doc(),
-            Some("open") => {
-                if let Some(ps) = rfd::FileDialog::new()
-                    .add_filter("Imágenes", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
-                    .pick_files()
-                {
-                    for p in ps {
-                        self.open_path(p);
-                    }
+            Some("open") => Self::pick_images(ui.ctx(), self, |app, ps| {
+                for p in ps {
+                    app.open_path(p);
                 }
-            }
-            Some("save") => self.save(false),
+            }),
+            Some("save") => self.save(ui.ctx(), false),
+            Some("pdf") => self.export_pdf(ui.ctx()),
             Some("paste") => self.start_paste(ui.ctx()),
             Some("copy") => self.copy(),
             Some("watermarks") => self.show_watermarks = !self.show_watermarks,
@@ -3115,8 +3243,45 @@ impl App {
                     if (a.changed() || b.changed()) && (w != self.doc.w || h != self.doc.h) {
                         self.snapshot_once("canvas");
                         self.doc.resize_canvas(w, h, Vec2::ZERO);
+                        self.canvas_manual = true;
                     }
                 });
+                // Conversor a tamaño de impresión: cm = px ÷ ppp × 2.54.
+                let dpi = self.settings.dpi;
+                let (mut wc, mut hc) = (px_to_cm(self.doc.w, dpi), px_to_cm(self.doc.h, dpi));
+                ui.horizontal(|ui| {
+                    fn cm(v: &mut f32) -> egui::DragValue<'_> {
+                        egui::DragValue::new(v).range(0.01..=500.0).speed(0.05).fixed_decimals(2).suffix(" cm")
+                    }
+                    let a = ui.add(cm(&mut wc));
+                    ui.label("×");
+                    let b = ui.add(cm(&mut hc));
+                    if a.changed() || b.changed() {
+                        let (w, h) = (cm_to_px(wc, dpi), cm_to_px(hc, dpi));
+                        if w != self.doc.w || h != self.doc.h {
+                            self.snapshot_once("canvas");
+                            self.doc.resize_canvas(w, h, Vec2::ZERO);
+                            self.canvas_manual = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Resolución");
+                    let mut d = self.settings.dpi;
+                    let r = ui
+                        .add(egui::DragValue::new(&mut d).range(10.0..=2400.0).speed(1.0).fixed_decimals(0).suffix(" ppp"))
+                        .on_hover_text("Pixeles por pulgada al imprimir: 300 para fotos, 150 para borradores. Cambia los cm, no los pixeles.");
+                    if r.changed() {
+                        self.settings.dpi = d;
+                    }
+                    if r.drag_stopped() || r.lost_focus() {
+                        self.settings.save();
+                    }
+                });
+                if self.doc.objects.is_empty() {
+                    ui.checkbox(&mut self.canvas_manual, "Conservar este tamaño al pegar")
+                        .on_hover_text("La primera imagen se acomoda en el lienzo en vez de cambiarlo. Se activa solo al escribir un tamaño.");
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .button("Ajustar al contenido")
@@ -3163,8 +3328,10 @@ impl App {
             });
         }
 
-        ui.add_space(8.0);
-        self.filters_card(ui);
+        if self.show_filters && self.tool != Tool::Crop {
+            ui.add_space(8.0);
+            self.filters_card(ui);
+        }
 
         ui.add_space(8.0);
         ui.label(egui::RichText::new(&self.status).small().color(pal.dim()));
@@ -3591,14 +3758,34 @@ impl App {
             full_w - l - r,
             full_h - t - bo
         ));
+        ui.add_space(4.0);
+        // Botón principal: relleno de acento, texto del color de fondo.
+        let ink = Color32::from_rgb(pal.base[0] as u8, pal.base[1] as u8, pal.base[2] as u8);
+        let apply = ui
+            .scope(|ui| {
+                let w = &mut ui.visuals_mut().widgets;
+                for (st, fill) in [
+                    (&mut w.inactive, pal.accent()),
+                    (&mut w.hovered, pal.highlight()),
+                    (&mut w.active, pal.highlight()),
+                ] {
+                    st.weak_bg_fill = fill;
+                    st.bg_fill = fill;
+                    st.bg_stroke = Stroke::NONE;
+                    st.fg_stroke = Stroke::new(1.5, ink);
+                }
+                let text = egui::RichText::new("Recortar").size(15.0).strong().color(ink);
+                let btn = match self.icons.as_ref().and_then(|i| i.image("crop", 18.0, ink)) {
+                    Some(img) => egui::Button::image_and_text(img, text),
+                    None => egui::Button::new(text),
+                };
+                ui.add(btn.min_size(Vec2::new(ui.available_width(), 36.0)))
+            })
+            .inner;
+        if apply.on_hover_text("Enter o doble clic adentro").clicked() {
+            self.apply_crop();
+        }
         ui.horizontal(|ui| {
-            if ui
-                .button("Recortar")
-                .on_hover_text("Enter o doble clic adentro")
-                .clicked()
-            {
-                self.apply_crop();
-            }
             if ui.button("Restablecer").clicked() {
                 self.reset_crop();
             }
@@ -3806,15 +3993,25 @@ impl App {
             });
         });
         if pick {
-            let mut d = rfd::FileDialog::new();
-            if let Some(cur) = &root {
-                d = d.set_directory(cur);
-            }
-            if let Some(p) = d.pick_folder() {
-                self.settings.browse_dir = Some(p.clone());
-                self.settings.save();
-                go = Some(p);
-            }
+            let cur = root.clone();
+            self.run_dialog(
+                ui.ctx(),
+                move || {
+                    let mut d = rfd::AsyncFileDialog::new();
+                    if let Some(cur) = &cur {
+                        d = d.set_directory(cur);
+                    }
+                    pollster::block_on(d.pick_folder()).map(|h| h.path().to_path_buf())
+                },
+                |app, p| {
+                    if let Some(p) = p {
+                        app.settings.browse_dir = Some(p.clone());
+                        app.settings.save();
+                        app.browser.cwd = Some(p);
+                        app.browser.scroll = 0.0;
+                    }
+                },
+            );
         }
         if let Some(g) = go {
             self.browser.cwd = Some(g);
@@ -4029,13 +4226,13 @@ impl App {
             });
         });
         if add {
-            if let Some(ps) = rfd::FileDialog::new().add_filter("Imágenes", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]).pick_files() {
+            Self::pick_images(ui.ctx(), self, |app, ps| {
                 for p in ps {
-                    if let Err(e) = self.settings.add_watermark(&p) {
-                        self.status = e;
+                    if let Err(e) = app.settings.add_watermark(&p) {
+                        app.status = e;
                     }
                 }
-            }
+            });
         }
         if let Some(p) = remove {
             self.settings.remove_watermark(&p);
@@ -4505,7 +4702,14 @@ impl App {
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
+        // En Hyprland el fondo lo pone el compositor (desenfoque detrás de la ventana transparente);
+        // macOS no pinta nada detrás, así que ahí va el color de fondo del tema, opaco.
+        if cfg!(target_os = "macos") {
+            let [r, g, b] = self.theme.base;
+            [r / 255.0, g / 255.0, b / 255.0, 1.0]
+        } else {
+            [0.0; 4]
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -4520,6 +4724,7 @@ impl eframe::App for App {
         }
         self.now = ctx.input(|i| i.time);
         self.poll_paste();
+        self.poll_dialog();
         self.poll_upscale();
         self.sync_group();
         self.shortcuts(&ctx);
@@ -4572,7 +4777,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])
             .with_app_id("powerimage")
-            .with_transparent(true)
+            .with_transparent(!cfg!(target_os = "macos"))
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -5085,6 +5290,85 @@ mod tests {
         let mut o2 = o.clone();
         o2.transform(b, Rect::from_center_size(b.center(), b.size() * 0.5));
         assert_eq!(o2.bounds().size(), Vec2::new(100.0, 10.0));
+    }
+
+    #[test]
+    fn manual_canvas_keeps_its_size_on_first_paste() {
+        let img = || image::RgbaImage::from_pixel(1000, 500, image::Rgba([10, 20, 30, 255]));
+        let mut app = App::new(None);
+        app.add_image(img());
+        assert_eq!((app.doc.w, app.doc.h), (1000, 500), "sin tamaño manual la imagen define el lienzo");
+
+        let mut app = App::new(None);
+        app.doc.resize_canvas(400, 400, Vec2::ZERO);
+        app.canvas_manual = true;
+        app.add_image(img());
+        assert_eq!((app.doc.w, app.doc.h), (400, 400), "el lienzo manual no cambia");
+        let r = app.doc.objects[0].bounds();
+        assert_eq!((r.width(), r.height()), (400.0, 200.0), "la imagen se encoge para caber");
+        assert_eq!(r.min.y, 100.0, "y queda centrada");
+
+        app.new_doc();
+        assert!(!app.canvas_manual, "un lienzo nuevo vuelve al comportamiento normal");
+    }
+
+    #[test]
+    fn cm_conversion_and_pdf_page_size() {
+        assert_eq!(cm_to_px(21.0, 300.0), 2480);
+        assert!((px_to_cm(2480, 300.0) - 21.0).abs() < 0.01);
+        let dir = std::env::temp_dir().join(format!("powerimage-pdf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.pdf");
+        let mut img = image::RgbaImage::from_pixel(600, 300, image::Rgba([200, 0, 0, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        pdf::write(&path, &img, 300.0).unwrap();
+        let txt = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        assert!(txt.starts_with("%PDF-1.4"));
+        assert!(txt.contains("/MediaBox [0 0 144.000 72.000]"), "600×300 px a 300 ppp = 2×1 pulgadas");
+        assert!(txt.contains("/SMask 6 0 R"), "la transparencia va en una máscara");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crop_hides_filters_and_shows_crop_button() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut app = App::new(None);
+        app.add_image(image::RgbaImage::from_pixel(400, 300, image::Rgba([200, 200, 200, 255])));
+        app.selected = Some(app.doc.objects[0].id);
+        let ctx = egui::Context::default();
+        theme::install_font(&ctx);
+        let frame = |app: &mut App| {
+            let mut found = vec![];
+            for _ in 0..4 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1600.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    if app.icons.is_none() {
+                        app.icons = Some(icons::Icons::load(ui.ctx()));
+                    }
+                    app.panels(ui);
+                });
+                found.clear();
+                out.shapes.iter().for_each(|c| texts(&c.shape, &mut found));
+            }
+            found
+        };
+        let has = |f: &[(String, Rect)], t: &str| f.iter().any(|(s, _)| s == t);
+        assert!(!has(&frame(&mut app), "FILTROS"), "los filtros arrancan ocultos");
+        app.show_filters = true;
+        assert!(has(&frame(&mut app), "FILTROS"), "con el botón activo se ven los filtros");
+        app.set_tool(Tool::Crop);
+        let f = frame(&mut app);
+        assert!(!has(&f, "FILTROS"), "en recorte no se ven los filtros");
+        assert!(has(&f, "Recortar"), "falta el botón Recortar");
     }
 
     #[test]
