@@ -16,8 +16,6 @@ cargo install --path .
 ff-powerimage foto.png
 ```
 
-Si el repositorio es privado, `git clone` pide el usuario de GitHub y un token personal en lugar de la contraseña.
-
 ### Limitaciones en macOS
 
 PowerImage está pensado para Linux (Hyprland); en Mac abre, pero:
