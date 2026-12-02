@@ -7,12 +7,12 @@ Visor y editor de imágenes (PNG, JPEG, WebP, GIF, BMP) hecho en Rust con eframe
 No hay binario listo para Mac: se compila desde el código.
 
 ```sh
-xcode-select --install                                          # compilador de Apple
-curl --proto '=https' -sSf https://sh.rustup.rs | sh            # Rust
+xcode-select --install 
+curl --proto '=https' -sSf https://sh.rustup.rs | sh
 source ~/.cargo/env
 git clone https://github.com/ralf-jar/powerimage.git
 cd powerimage
-cargo install --path .        # compila e instala en ~/.cargo/bin/ff-powerimage
+cargo install --path .
 ff-powerimage foto.png
 ```
 
