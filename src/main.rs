@@ -2,6 +2,7 @@ mod browser;
 mod clip;
 mod doc;
 mod icons;
+mod marks;
 mod pdf;
 mod settings;
 mod text;
@@ -31,6 +32,8 @@ enum Drag {
     },
     Move {
         ids: Vec<u64>,
+        /// Dónde se dio el clic, en pantalla: el movimiento sale de cuánto se movió el mouse,
+        /// así un cambio de la vista (el área del lienzo se corre) no mueve el objeto.
         start: Pos2,
         /// Desplazamiento ya aplicado (con el imán de las guías).
         applied: Vec2,
@@ -237,6 +240,9 @@ struct App {
     tex: HashMap<u64, (u64, egui::TextureHandle, Rect)>,
     checker: Option<egui::TextureHandle>,
     pasting: Option<mpsc::Receiver<Result<Vec<image::RgbaImage>, String>>>,
+    /// Lo último copiado con Ctrl+C: los objetos tal cual y la imagen que se mandó al portapapeles.
+    /// Si al pegar el portapapeles sigue teniendo esa imagen, se pegan los objetos (texto editable, etc.).
+    obj_clip: Option<(Vec<Object>, image::RgbaImage)>,
     /// Diálogo de archivos abierto en otro hilo: al elegir, manda lo que hay que hacer con el resultado.
     dialog: Option<mpsc::Receiver<DialogDone>>,
     /// Escalado con IA en curso: objeto + resultado.
@@ -249,6 +255,9 @@ struct App {
     browser: browser::Browser,
     ctx_slot: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
     wm_thumbs: HashMap<PathBuf, egui::TextureHandle>,
+    mark_thumbs: HashMap<u64, egui::TextureHandle>,
+    /// Qué mostraba el panel derecho en el cuadro anterior (ver `panels`).
+    side_key: (Option<u64>, usize, Option<Tool>),
     status: String,
     last_press: (f64, Pos2),
     crop: Option<Rect>,
@@ -313,6 +322,7 @@ impl App {
             tex: HashMap::new(),
             checker: None,
             pasting: None,
+            obj_clip: None,
             dialog: None,
             upscaling: None,
             upscale_factor: 2,
@@ -322,6 +332,8 @@ impl App {
             browser: browser::Browser::new(ctx_slot.clone()),
             ctx_slot,
             wm_thumbs: HashMap::new(),
+            mark_thumbs: HashMap::new(),
+            side_key: (None, 0, None),
             last_press: (0.0, Pos2::ZERO),
             crop: None,
             now: 0.0,
@@ -567,7 +579,7 @@ impl App {
     fn start_move(&self, ids: Vec<u64>, p: Pos2) -> Drag {
         let ids: Vec<u64> = ids.into_iter().filter(|id| self.obj(*id).is_some_and(|o| !o.locked)).collect();
         let orig = ids.iter().filter_map(|id| self.obj(*id)).map(Self::visual_box).reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING);
-        Drag::Move { ids, start: p, applied: Vec2::ZERO, orig }
+        Drag::Move { ids, start: self.to_screen(p), applied: Vec2::ZERO, orig }
     }
 
     /// Imán de alineación (como en PowerPoint): orillas y centro de `b` contra los del lienzo y
@@ -847,9 +859,40 @@ impl App {
         let Ok(res) = rx.try_recv() else { return };
         self.pasting = None;
         match res {
-            Ok(imgs) => imgs.into_iter().for_each(|i| self.add_image(i)),
+            Ok(imgs) => {
+                if let ([img], Some((objs, copied))) = (imgs.as_slice(), &self.obj_clip) {
+                    if img.dimensions() == copied.dimensions() && img.as_raw() == copied.as_raw() {
+                        let objs = objs.clone();
+                        self.paste_objects(&objs);
+                        return;
+                    }
+                }
+                imgs.into_iter().for_each(|i| self.add_image(i))
+            }
             Err(e) => self.status = e,
         }
+    }
+
+    /// Pega copias de los objetos 10 px más allá; cada pegado siguiente avanza otros 10.
+    fn paste_objects(&mut self, objs: &[Object]) {
+        if objs.is_empty() {
+            return;
+        }
+        self.snapshot();
+        let mut ids = vec![];
+        for o in objs {
+            let mut o = o.duplicate();
+            o.translate(Vec2::splat(10.0));
+            ids.push(o.id);
+            self.doc.objects.push(o);
+        }
+        if let Some((clip, _)) = &mut self.obj_clip {
+            clip.iter_mut().for_each(|o| o.translate(Vec2::splat(10.0)));
+        }
+        self.selected = ids.last().copied();
+        self.group = if ids.len() > 1 { ids } else { vec![] };
+        self.tool = Tool::Select;
+        self.status = "Pegado".into();
     }
 
     /// Copia la imagen completa.
@@ -924,6 +967,7 @@ impl App {
     }
 
     fn copy(&mut self) {
+        self.obj_clip = None;
         let img = self.doc.export();
         self.status = match clip::copy_image(&img) {
             Ok(()) => format!("Imagen de {}×{} copiada", img.width(), img.height()),
@@ -934,6 +978,7 @@ impl App {
     /// Ctrl+C: solo el objeto elegido; sin selección, todo.
     fn copy_shortcut(&mut self) {
         if let (true, Some(p)) = (self.browser.focus, self.browser.selected.clone()) {
+            self.obj_clip = None;
             self.status = match image::open(&p) {
                 Ok(img) => match clip::copy_image(&img.to_rgba8()) {
                     Ok(()) => format!("Copiada: {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
@@ -955,7 +1000,10 @@ impl App {
             self.copy();
             return;
         };
-        self.status = match clip::copy_image(&img) {
+        let objs: Vec<Object> = objs.into_iter().cloned().collect();
+        let res = clip::copy_image(&img);
+        self.obj_clip = res.is_ok().then(|| (objs, img.clone()));
+        self.status = match res {
             Ok(()) => format!(
                 "Objeto de {}×{} copiado (el botón de arriba copia todo)",
                 img.width(),
@@ -1420,7 +1468,13 @@ impl App {
         (self.to_screen(top), self.to_screen(up))
     }
 
+    /// Manijas del lienzo: solo con el lienzo enfocado (nada seleccionado, herramienta de
+    /// selección) o mientras se arrastran; si no, estorban sobre las del objeto.
     fn canvas_handles(&self) -> Vec<((i32, i32), Rect)> {
+        let focused = self.selected.is_none() && self.group.is_empty() && self.tool == Tool::Select;
+        if !focused && !matches!(self.drag, Some(Drag::Canvas { .. })) {
+            return vec![];
+        }
         let s = self.rect_to_screen(Rect::from_min_size(
             Pos2::ZERO,
             Vec2::new(self.doc.w as f32, self.doc.h as f32),
@@ -2258,7 +2312,12 @@ impl App {
             }
             Some(Drag::Move { ids, start, applied, orig }) => {
                 let (ids, start, done, orig) = (ids.clone(), *start, *applied, *orig);
-                let want = p - start;
+                let want = (ps - start) / self.zoom;
+                // Un clic sin mover no debe mover nada: sin esto el imán jalaba el objeto hacia
+                // la guía más cercana en cada clic.
+                if done == Vec2::ZERO && want.length() * self.zoom < 3.0 {
+                    return;
+                }
                 let (snap, guides) = if self.alt_down { (Vec2::ZERO, vec![]) } else { self.snap_box(orig.translate(want), &ids) };
                 let total = want + snap;
                 let d = total - done;
@@ -2928,7 +2987,7 @@ impl App {
     ) -> bool {
         // Columnas fijas (etiqueta | deslizador | valor) para que todas las filas queden alineadas.
         const LABEL_W: f32 = 86.0;
-        const VALUE_W: f32 = 74.0;
+        const VALUE_W: f32 = 84.0;
         ui.horizontal(|ui| {
             let h = ui.spacing().interact_size.y;
             ui.add_sized([LABEL_W, h], egui::Label::new(label).truncate());
@@ -3320,7 +3379,7 @@ impl App {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "Jala las orillas del lienzo para agrandarlo sin deformar nada",
+                        "Con nada seleccionado (Esc o clic fuera), jala las orillas del lienzo para agrandarlo sin deformar nada",
                     )
                     .small()
                     .color(pal.dim()),
@@ -4166,15 +4225,110 @@ impl App {
         }
     }
 
+    /// Aplica un formato guardado: a lo seleccionado del mismo tipo o, si no hay, a la
+    /// herramienta (lo siguiente que se dibuje o escriba sale con ese formato).
+    fn apply_mark(&mut self, id: u64) {
+        let Some(m) = self.settings.marks.iter().find(|m| m.id == id).cloned() else { return };
+        let is_text = matches!(m.kind, Kind::Text { .. });
+        let same = |o: &Object| matches!(o.kind, Kind::Text { .. }) == is_text && marks::can_save(o);
+        let ids: Vec<u64> = self.sel_ids().into_iter().filter(|id| self.obj(*id).is_some_and(same)).collect();
+        if !ids.is_empty() {
+            let f = Format::from(&m);
+            self.snapshot();
+            for id in ids {
+                if let Some(o) = self.obj_mut(id) {
+                    f.apply(o);
+                }
+            }
+            self.status = "Formato aplicado".into();
+            return;
+        }
+        match &m.kind {
+            Kind::Text { family, size, color, style, .. } => {
+                (self.text_family, self.text_size, self.text_color, self.text_style) = (family.clone(), *size, c32(*color), *style);
+                self.tool = Tool::Text;
+                self.status = "Formato listo: el próximo texto sale así".into();
+            }
+            Kind::Shape { shape, stroke, width, fill, radius, .. } => {
+                (self.stroke_color, self.stroke_width, self.radius) = (c32(*stroke), *width, *radius);
+                self.fill_on = fill.is_some();
+                if let Some(f) = fill {
+                    self.fill_color = c32(*f);
+                }
+                self.tool = Tool::Shape(*shape);
+                self.status = "Formato listo: la próxima figura sale así".into();
+            }
+            _ => {}
+        }
+        self.selected = None;
+        self.group.clear();
+    }
+
+    /// Guarda el formato de la figura o el texto seleccionado (sin su contenido).
+    fn save_mark(&mut self) {
+        let Some(o) = self.selected_obj().filter(|_| !self.is_group()).cloned() else { return };
+        if self.settings.add_mark(&o) {
+            self.status = "Formato guardado".into();
+        }
+    }
+
+    /// Recuadro de 64 px con miniatura y ✕ al pasar el mouse. Devuelve (clic, clic en la ✕).
+    fn mark_tile(ui: &mut egui::Ui, pal: theme::Palette, tex: Option<&egui::TextureHandle>, tip: String) -> (bool, bool) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::click());
+        ui.painter().rect_filled(rect, pal.radius as f32, if resp.hovered() { pal.hover_bg() } else { pal.surface() });
+        if let Some(tex) = tex {
+            let ts = tex.resolution_vec2();
+            let k = (56.0 / ts.x).min(56.0 / ts.y);
+            ui.painter().image(tex.id(), Rect::from_center_size(rect.center(), ts * k), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+        let x_rect = Rect::from_center_size(rect.right_top() + Vec2::new(-9.0, 9.0), Vec2::splat(16.0));
+        let over_x = resp.hovered() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| x_rect.contains(h));
+        if resp.hovered() {
+            ui.painter().circle_filled(x_rect.center(), 8.0, if over_x { Color32::from_rgb(200, 60, 60) } else { Color32::from_black_alpha(170) });
+            let c = x_rect.center();
+            for (a, b) in [(Vec2::new(-3.5, -3.5), Vec2::new(3.5, 3.5)), (Vec2::new(-3.5, 3.5), Vec2::new(3.5, -3.5))] {
+                ui.painter().line_segment([c + a, c + b], Stroke::new(1.5, Color32::WHITE));
+            }
+        }
+        (resp.on_hover_text(tip).clicked(), over_x)
+    }
+
+    /// Recuadro "+" (atenuado si no se puede usar).
+    fn plus_tile(ui: &mut egui::Ui, pal: theme::Palette, enabled: bool, tip: &str) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(64.0), if enabled { Sense::click() } else { Sense::hover() });
+        let hot = enabled && resp.hovered();
+        ui.painter().rect_stroke(rect.shrink(1.0), pal.radius as f32, Stroke::new(1.0, if hot { pal.accent() } else { pal.line() }), egui::StrokeKind::Inside);
+        let col = if hot { pal.accent() } else if enabled { pal.dim() } else { pal.line() };
+        let c = rect.center();
+        ui.painter().line_segment([c - Vec2::new(10.0, 0.0), c + Vec2::new(10.0, 0.0)], Stroke::new(2.0, col));
+        ui.painter().line_segment([c - Vec2::new(0.0, 10.0), c + Vec2::new(0.0, 10.0)], Stroke::new(2.0, col));
+        resp.on_hover_text(tip).clicked() && enabled
+    }
+
+    fn mark_section(ui: &mut egui::Ui, pal: theme::Palette, title: &str) {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(title).small().strong().color(pal.dim()));
+    }
+
     fn watermark_card(&mut self, ui: &mut egui::Ui) {
         let pal = self.theme;
-        let mut insert = None;
-        let mut remove = None;
-        let mut add = false;
-        Self::card(pal, ui, "MARCA DE AGUA", |ui| {
-            if self.settings.watermarks.is_empty() {
-                ui.label(egui::RichText::new("Agrega una imagen (tu logo, firma…) para ponerla en un clic. Se queda guardada.").small().color(pal.dim()));
+        let (mut insert, mut remove, mut add) = (None, None, false);
+        let (mut apply_mark, mut remove_mark, mut save_mark) = (None, None, false);
+        let sel = self.selected_obj().filter(|_| !self.is_group()).filter(|o| marks::can_save(o));
+        let sel_text = sel.map(|o| matches!(o.kind, Kind::Text { .. }));
+        for m in &self.settings.marks {
+            if !self.mark_thumbs.contains_key(&m.id) {
+                if let Some((pix, _)) = m.render(&Filters::default()) {
+                    let img = image::DynamicImage::ImageRgba8(doc::pixmap_to_image(&pix));
+                    let t = img.thumbnail(128, 128).to_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw());
+                    let tex = ui.ctx().load_texture(format!("mark:{}", m.id), ci, egui::TextureOptions::LINEAR);
+                    self.mark_thumbs.insert(m.id, tex);
+                }
             }
+        }
+        Self::card(pal, ui, "MARCA DE AGUA", |ui| {
+            Self::mark_section(ui, pal, "Imágenes");
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                 for p in self.settings.watermarks.clone() {
@@ -4186,44 +4340,32 @@ impl App {
                             self.wm_thumbs.insert(p.clone(), tex);
                         }
                     }
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::click());
-                    let r = pal.radius as f32;
-                    ui.painter().rect_filled(rect, r, if resp.hovered() { pal.hover_bg() } else { pal.surface() });
-                    if let Some(tex) = self.wm_thumbs.get(&p) {
-                        let ts = tex.resolution_vec2();
-                        let k = (56.0 / ts.x).min(56.0 / ts.y);
-                        ui.painter().image(tex.id(), Rect::from_center_size(rect.center(), ts * k), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                    }
-                    let x_rect = Rect::from_center_size(rect.right_top() + Vec2::new(-9.0, 9.0), Vec2::splat(16.0));
-                    let over_x = resp.hovered() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| x_rect.contains(h));
-                    if resp.hovered() {
-                        ui.painter().circle_filled(x_rect.center(), 8.0, if over_x { Color32::from_rgb(200, 60, 60) } else { Color32::from_black_alpha(170) });
-                        let c = x_rect.center();
-                        for (a, b) in [(Vec2::new(-3.5, -3.5), Vec2::new(3.5, 3.5)), (Vec2::new(-3.5, 3.5), Vec2::new(3.5, -3.5))] {
-                            ui.painter().line_segment([c + a, c + b], Stroke::new(1.5, Color32::WHITE));
-                        }
-                    }
                     let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    if resp.on_hover_text(format!("{name}\nClic: poner en el lienzo · ✕: quitar de la lista")).clicked() {
-                        if over_x {
-                            remove = Some(p.clone());
-                        } else {
-                            insert = Some(p.clone());
-                        }
+                    let (clicked, over_x) = Self::mark_tile(ui, pal, self.wm_thumbs.get(&p), format!("{name}\nClic: poner en el lienzo · ✕: quitar de la lista"));
+                    if clicked {
+                        if over_x { remove = Some(p.clone()) } else { insert = Some(p.clone()) }
                     }
                 }
-                // Recuadro "+" para agregar otra.
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::click());
-                let hot = resp.hovered();
-                ui.painter().rect_stroke(rect.shrink(1.0), pal.radius as f32, Stroke::new(1.0, if hot { pal.accent() } else { pal.line() }), egui::StrokeKind::Inside);
-                let col = if hot { pal.accent() } else { pal.dim() };
-                let c = rect.center();
-                ui.painter().line_segment([c - Vec2::new(10.0, 0.0), c + Vec2::new(10.0, 0.0)], Stroke::new(2.0, col));
-                ui.painter().line_segment([c - Vec2::new(0.0, 10.0), c + Vec2::new(0.0, 10.0)], Stroke::new(2.0, col));
-                if resp.on_hover_text("Agregar una imagen como marca de agua").clicked() {
-                    add = true;
-                }
+                add = Self::plus_tile(ui, pal, true, "Agregar una imagen (tu logo, firma…) como marca de agua");
             });
+            for (text, title, what) in [(false, "Formatos de figura", "figura"), (true, "Formatos de texto", "texto")] {
+                Self::mark_section(ui, pal, title);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                    for m in self.settings.marks.iter().filter(|m| matches!(m.kind, Kind::Text { .. }) == text) {
+                        let tip = format!("Clic: aplicar a la {what} seleccionada (sin selección, la próxima {what} sale así) · ✕: quitar de la lista");
+                        let (clicked, over_x) = Self::mark_tile(ui, pal, self.mark_thumbs.get(&m.id), tip);
+                        if clicked {
+                            if over_x { remove_mark = Some(m.id) } else { apply_mark = Some(m.id) }
+                        }
+                    }
+                    let ok = sel_text == Some(text);
+                    let tip = if ok { format!("Guardar el formato de la {what} seleccionada") } else { format!("Selecciona una {what} para guardar su formato") };
+                    if Self::plus_tile(ui, pal, ok, &tip) {
+                        save_mark = true;
+                    }
+                });
+            }
         });
         if add {
             Self::pick_images(ui.ctx(), self, |app, ps| {
@@ -4240,6 +4382,16 @@ impl App {
         }
         if let Some(p) = insert {
             self.insert_watermark(&p);
+        }
+        if save_mark {
+            self.save_mark();
+        }
+        if let Some(id) = remove_mark {
+            self.settings.remove_mark(id);
+            self.mark_thumbs.remove(&id);
+        }
+        if let Some(id) = apply_mark {
+            self.apply_mark(id);
         }
     }
 
@@ -4674,11 +4826,19 @@ impl App {
             .resizable(false)
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)))
             .show(ui, |ui| self.toolbar(ui));
+        // Si cambia lo que muestra el panel (otra selección u herramienta), su alto cambia y el
+        // desplazamiento se corregía un cuadro tarde: se veía un salto. Se descarta ese cuadro.
+        let key = (self.selected, self.group.len(), Some(self.tool));
+        if key != self.side_key {
+            self.side_key = key;
+            ui.ctx().request_discard("cambió el panel derecho");
+        }
         // Ancho fijo: si algún control pidiera de más, egui agrandaría el panel en cada cuadro
         // (crecía sin parar hacia la izquierda con una imagen girada fuera del lienzo).
         let side = egui::Panel::right("side")
             .exact_size(300.0)
             .resizable(false)
+            .show_separator_line(false)
             .frame(egui::Frame::new().inner_margin(egui::Margin {
                 left: 4,
                 right: 12,
@@ -4686,7 +4846,14 @@ impl App {
                 bottom: 8,
             }))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.side(ui));
+                // En un Ui hijo que no le pasa su tamaño al panel: si algún control se sale del
+                // ancho, egui recortaba el panel a 300 px corriendo su orilla izquierda, y el
+                // área del lienzo crecía y el lienzo se recentraba (parpadeo, y un clic "quieto"
+                // se volvía arrastre).
+                let rect = ui.max_rect();
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                child.shrink_clip_rect(rect);
+                egui::ScrollArea::vertical().show(&mut child, |ui| self.side(ui));
             })
             .response
             .rect
@@ -5228,7 +5395,69 @@ mod tests {
         assert_eq!(app.selected, Some(o.id));
         app.settings.remove_watermark(&saved);
         assert!(!saved.exists());
+        // Formatos de figura y de texto: solo el formato, sin el texto ni la geometría.
+        let mut shape = Object::new(Kind::Shape { shape: ShapeKind::Ellipse, a: Pos2::new(10.0, 10.0), b: Pos2::new(210.0, 110.0), stroke: [255, 0, 0, 255], width: 6.0, fill: Some([0, 0, 255, 128]), radius: 0.0 });
+        shape.filters.opacity = 0.5;
+        shape.effects.shadow = Some(Shadow { color: [0, 0, 0, 200], dx: 3.0, dy: 4.0, blur: 5.0 });
+        let style = TextStyle { bold: true, align: Align::Center, outline: Some(([255, 255, 255, 255], 2.0)), letter: 1.5, ..Default::default() };
+        let text = Object::new(Kind::Text { text: "© Ralf".into(), family: "Adwaita Sans".into(), size: 40.0, color: [10, 20, 30, 255], pos: Pos2::new(5.0, 5.0), style });
+        assert!(app.settings.add_mark(&shape) && app.settings.add_mark(&text));
+        assert!(!app.settings.add_mark(&app.doc.objects[0]), "una imagen no se guarda como formato");
+        let again = settings::Settings::load();
+        assert_eq!(again.marks.len(), 2);
+        let (s2, t2) = (&again.marks[0], &again.marks[1]);
+        assert_eq!((s2.filters.opacity, s2.effects.shadow), (0.5, shape.effects.shadow));
+        let Kind::Shape { fill: Some([0, 0, 255, 128]), width, .. } = s2.kind else { panic!() };
+        assert_eq!(width, 6.0);
+        let Kind::Text { text: ref txt, size, style: st, .. } = t2.kind else { panic!() };
+        assert_eq!((txt.as_str(), size, st), ("Aa", 40.0, style), "el texto no se guarda");
+        app.settings = again;
+        let (sid, tid) = (app.settings.marks[0].id, app.settings.marks[1].id);
+        // Con un texto seleccionado: le cambia el formato pero no lo que dice.
+        let mine = Object::new(Kind::Text { text: "Hola".into(), family: "Adwaita Sans".into(), size: 12.0, color: [0, 0, 0, 255], pos: Pos2::new(50.0, 60.0), style: TextStyle::default() });
+        app.selected = Some(mine.id);
+        app.doc.objects.push(mine);
+        let n = app.doc.objects.len();
+        app.apply_mark(tid);
+        assert_eq!(app.doc.objects.len(), n, "no agrega objetos");
+        let Kind::Text { text: ref txt, size, style: st, color, pos, .. } = app.doc.objects.last().unwrap().kind else { panic!() };
+        assert_eq!((txt.as_str(), size, st, color, pos), ("Hola", 40.0, style, [10, 20, 30, 255], Pos2::new(50.0, 60.0)));
+        // Un formato de figura no toca un texto; sin figura seleccionada queda listo en la herramienta.
+        app.apply_mark(sid);
+        assert_eq!(app.tool, Tool::Shape(ShapeKind::Ellipse));
+        assert!(app.fill_on && app.stroke_width == 6.0);
+        let Kind::Text { size, .. } = app.doc.objects.last().unwrap().kind else { panic!() };
+        assert_eq!(size, 40.0);
+        app.settings.remove_mark(sid);
+        assert_eq!(settings::Settings::load().marks.len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pasting_own_copy_keeps_text_editable() {
+        let mut app = App::new(None);
+        app.add_image(image::RgbaImage::new(400, 300));
+        let t = Object::new(Kind::Text { text: "Hola".into(), family: "Adwaita Sans".into(), size: 40.0, color: [0, 0, 0, 255], pos: Pos2::new(20.0, 20.0), style: TextStyle::default() });
+        let img = app.doc.export_objects(&[&t]).unwrap();
+        app.obj_clip = Some((vec![t.clone()], img.clone()));
+        let feed = |app: &mut App, imgs: Vec<image::RgbaImage>| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Ok(imgs)).unwrap();
+            app.pasting = Some(rx);
+            app.poll_paste();
+        };
+        // El portapapeles sigue con lo que copiamos: entra como texto, 10 px más allá.
+        feed(&mut app, vec![img.clone()]);
+        let o = app.doc.objects.last().unwrap();
+        let Kind::Text { text, pos, .. } = &o.kind else { panic!("se pegó como imagen") };
+        assert_eq!((text.as_str(), *pos), ("Hola", Pos2::new(30.0, 30.0)));
+        assert_eq!(app.selected, Some(o.id));
+        feed(&mut app, vec![img]);
+        let Kind::Text { pos, .. } = &app.doc.objects.last().unwrap().kind else { panic!() };
+        assert_eq!(*pos, Pos2::new(40.0, 40.0), "cada pegado avanza");
+        // Otra imagen en el portapapeles (copiada fuera): se pega como imagen.
+        feed(&mut app, vec![image::RgbaImage::new(5, 5)]);
+        assert!(app.doc.objects.last().unwrap().is_image());
     }
 
     #[test]
@@ -5900,3 +6129,158 @@ mod tests {
         assert_eq!((b.min, b.width()), (Pos2::new(150.0, 100.0), 100.0));
     }
 }
+
+
+#[cfg(test)]
+mod side_scroll {
+    use super::*;
+
+    fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|x| texts(x, out)),
+            egui::Shape::Text(t) if t.pos.x > 900.0 => out.push(format!("{:.0},{:.0}:{}", t.pos.x, t.pos.y, t.galley.text())),
+            _ => {}
+        }
+    }
+
+    /// Un clic sin mover el mouse no mueve el objeto (el imán lo jalaba a la guía más cercana).
+    #[test]
+    fn click_without_moving_does_not_snap() {
+        let mut app = App::new(None);
+        app.add_image(image::RgbaImage::from_pixel(1000, 500, image::Rgba([200, 200, 200, 255])));
+        let t = Object::new(Kind::Text { text: "Hola".into(), family: text::default_family(), size: 40.0, color: [0, 0, 0, 255], pos: Pos2::new(20.0, 20.0), style: TextStyle::default() });
+        let tid = t.id;
+        app.doc.objects.push(t);
+        // Centro del texto 4 px a la derecha del centro del lienzo: dentro del alcance del imán.
+        let b = app.obj(tid).unwrap().bounds();
+        app.obj_mut(tid).unwrap().translate(Vec2::new(504.0 - b.center().x, 0.0));
+        let before = app.obj(tid).unwrap().bounds();
+        let ctx = egui::Context::default();
+        theme::install_font(&ctx);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 800.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                if app.icons.is_none() {
+                    app.icons = Some(icons::Icons::load(ui.ctx()));
+                }
+                app.panels(ui);
+            });
+            out.textures_delta.clear();
+        };
+        for _ in 0..4 {
+            frame(&mut app, vec![]);
+        }
+        let on_text = app.to_screen(before.center());
+        let empty = app.to_screen(Pos2::new(-30.0, -30.0));
+        let press = |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for _ in 0..5 {
+            for pos in [on_text, empty] {
+                frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+                frame(&mut app, vec![press(pos, true)]);
+                frame(&mut app, vec![press(pos, false)]);
+            }
+        }
+        assert_eq!(app.obj(tid).unwrap().bounds(), before, "el texto se movió solo");
+        // Si la vista se corre entre el clic y el siguiente cuadro (como pasaba en la app real),
+        // con el mouse quieto el texto tampoco se mueve.
+        frame(&mut app, vec![egui::Event::PointerMoved(on_text)]);
+        frame(&mut app, vec![press(on_text, true)]);
+        app.pan += Vec2::new(-5.0, 0.0);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![press(on_text, false)]);
+        app.pan += Vec2::new(5.0, 0.0);
+        assert_eq!(app.obj(tid).unwrap().bounds(), before, "la vista se corrió y arrastró el texto");
+        // Arrastrar sí sigue usando el imán: soltado cerca del centro queda en el centro.
+        // (Antes un clic fuera: sin reloj, dos clics en el mismo punto cuentan como doble clic.)
+        frame(&mut app, vec![egui::Event::PointerMoved(empty)]);
+        frame(&mut app, vec![press(empty, true)]);
+        frame(&mut app, vec![press(empty, false)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(on_text)]);
+        frame(&mut app, vec![press(on_text, true)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(on_text + Vec2::new(0.0, 20.0))]);
+        frame(&mut app, vec![press(on_text + Vec2::new(0.0, 20.0), false)]);
+        assert_eq!(app.obj(tid).unwrap().bounds().center().x, 500.0);
+    }
+
+    /// El área del lienzo no cambia al seleccionar un texto, aunque algún control del panel
+    /// pida más ancho (pasaba con tamaños grandes: el lienzo se recentraba y parpadeaba).
+    #[test]
+    fn canvas_area_stays_put_with_text_selected() {
+        let ctx = egui::Context::default();
+        theme::install_font(&ctx);
+        let mut app = App::new(None);
+        app.show_watermarks = true;
+        app.add_image(image::RgbaImage::from_pixel(963, 768, image::Rgba([200, 200, 200, 255])));
+        for (txt, size) in [("Hola", 40.0f32), ("Una frase más larga de prueba", 73.4), ("Hola mundo", 133.7), ("Hola", 300.0)] {
+            let t = Object::new(Kind::Text { text: txt.into(), family: text::default_family(), size, color: [0, 0, 0, 255], pos: Pos2::new(20.0, 20.0), style: TextStyle { outline: Some(([255, 255, 255, 255], 12.5)), letter: 10.25, line: 1.75, ..Default::default() } });
+            let tid = t.id;
+            app.doc.objects.retain(|o| o.is_image());
+            app.doc.objects.push(t);
+            let mut v = vec![];
+            for k in 0..6 {
+                app.selected = if k < 3 { None } else { Some(tid) };
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1561.0, 1000.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    if app.icons.is_none() {
+                        app.icons = Some(icons::Icons::load(ui.ctx()));
+                    }
+                    app.panels(ui);
+                });
+                v.push(app.view_rect);
+                out.textures_delta.clear();
+            }
+            assert!(v.iter().all(|r| *r == v[0]), "{txt} {size}: {v:?}");
+        }
+    }
+
+    /// Con el panel derecho desplazado, cambiar de una imagen a un texto no debe dar un cuadro
+    /// con el contenido fuera de lugar (el desplazamiento se corregía un cuadro tarde).
+    #[test]
+    fn switching_selection_does_not_jump() {
+        for wm in [false, true] {
+            for from in 0..3 {
+                for h in (360..=900).step_by(20) {
+                    let mut app = App::new(None);
+                    app.show_watermarks = wm;
+                    app.add_image(image::RgbaImage::from_pixel(400, 300, image::Rgba([200, 200, 200, 255])));
+                    let img = app.doc.objects[0].id;
+                    let shape = Object::new(Kind::Shape { shape: ShapeKind::Rect, a: Pos2::new(200.0, 100.0), b: Pos2::new(300.0, 200.0), stroke: [255, 0, 0, 255], width: 4.0, fill: None, radius: 0.0 });
+                    let sid = shape.id;
+                    app.doc.objects.push(shape);
+                    let t = Object::new(Kind::Text { text: "Hola".into(), family: text::default_family(), size: 40.0, color: [0, 0, 0, 255], pos: Pos2::new(20.0, 20.0), style: TextStyle::default() });
+                    let tid = t.id;
+                    app.doc.objects.push(t);
+                    app.selected = [Some(img), None, Some(sid)][from];
+                    let ctx = egui::Context::default();
+                    theme::install_font(&ctx);
+                    let mut frames = vec![];
+                    for k in 0..10 {
+                        let mut events = vec![];
+                        if k == 2 {
+                            events.push(egui::Event::PointerMoved(Pos2::new(1050.0, 200.0)));
+                            events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -3000.0), modifiers: Default::default(), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel });
+                        }
+                        if k == 5 {
+                            app.selected = Some(tid);
+                        }
+                        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, h as f32))), events, ..Default::default() };
+                        let mut out = ctx.run_ui(input, |ui| {
+                            if app.icons.is_none() {
+                                app.icons = Some(icons::Icons::load(ui.ctx()));
+                            }
+                            app.panels(ui);
+                        });
+                        let mut v = vec![];
+                        out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
+                        frames.push(v);
+                        out.textures_delta.clear();
+                    }
+                    assert_eq!(frames[5], frames[9], "marcas {wm}, desde {from}, alto {h}: el primer cuadro del texto ya sale acomodado");
+                }
+            }
+        }
+    }
+}
+
+
+

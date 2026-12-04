@@ -1,4 +1,4 @@
-//! Preferencias que sobreviven entre sesiones: marcas de agua y fuentes rápidas.
+//! Preferencias que sobreviven entre sesiones: marcas de agua (imágenes, formas y textos) y fuentes rápidas.
 //! Viven en ~/.local/share/powerimage/ (no en ~/.config, que es un repo de git).
 
 use std::path::{Path, PathBuf};
@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     /// Copias propias de las imágenes de marca de agua.
     pub watermarks: Vec<PathBuf>,
+    /// Formatos de figura y de texto (sin contenido, ver `marks::as_format`).
+    pub marks: Vec<crate::doc::Object>,
     /// Familias de fuente favoritas.
     pub fonts: Vec<String>,
     /// Carpeta del explorador de imágenes.
@@ -16,7 +18,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { watermarks: vec![], fonts: vec![], browse_dir: None, dpi: 300.0 }
+        Self { watermarks: vec![], marks: vec![], fonts: vec![], browse_dir: None, dpi: 300.0 }
     }
 }
 
@@ -56,6 +58,9 @@ impl Settings {
                 .filter(|p| p.exists())
                 .collect();
         }
+        if let Some(a) = v["marks"].as_array() {
+            s.marks = a.iter().filter_map(crate::marks::from_json).collect();
+        }
         if let Some(a) = v["fonts"].as_array() {
             s.fonts = a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect();
         }
@@ -72,6 +77,7 @@ impl Settings {
     pub fn save(&self) {
         let v = serde_json::json!({
             "watermarks": self.watermarks.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            "marks": self.marks.iter().filter_map(crate::marks::to_json).collect::<Vec<_>>(),
             "fonts": self.fonts,
             "browse_dir": self.browse_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "dpi": self.dpi,
@@ -103,6 +109,21 @@ impl Settings {
         if p.starts_with(dir()) {
             let _ = std::fs::remove_file(p);
         }
+        self.save();
+    }
+
+    /// Guarda el formato de la figura o el texto (sin su contenido).
+    pub fn add_mark(&mut self, o: &crate::doc::Object) -> bool {
+        if !crate::marks::can_save(o) {
+            return false;
+        }
+        self.marks.push(crate::marks::as_format(o));
+        self.save();
+        true
+    }
+
+    pub fn remove_mark(&mut self, id: u64) {
+        self.marks.retain(|m| m.id != id);
         self.save();
     }
 
