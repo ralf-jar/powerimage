@@ -285,18 +285,29 @@ pub fn install_font(ctx: &egui::Context) {
         Some(String::from_utf8_lossy(&o.stdout).to_string()).filter(|s| !s.is_empty())
     };
     let mut fonts = egui::FontDefinitions::default();
-    let regular = fc(&family);
-    if let Some(bytes) = regular.as_ref().and_then(|p| std::fs::read(p).ok()) {
-        fonts.font_data.insert("gtk".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    // macOS no tiene GTK ni fc-match: ahí va la fuente del sistema que encuentre `text`.
+    let mac = cfg!(target_os = "macos");
+    let data = |(bytes, index): (Vec<u8>, u32)| {
+        let mut d = egui::FontData::from_owned(bytes);
+        d.index = index;
+        std::sync::Arc::new(d)
+    };
+    let read = |p: &String| std::fs::read(p).ok().map(|b| (b, 0));
+    let regular = if mac { None } else { fc(&family) };
+    let regular_font = if mac { crate::text::ui_font(false) } else { regular.as_ref().and_then(read) };
+    if let Some(font) = regular_font {
+        fonts.font_data.insert("gtk".into(), data(font));
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "gtk".into());
     }
     // Negritas para los títulos: el archivo bold de la fuente de GTK si tiene uno propio;
     // si no (Adwaita Sans es variable), una copia estática en Bold que trae el programa.
-    let bold = fc(&format!("{family}:bold"))
-        .filter(|p| Some(p) != regular.as_ref())
-        .and_then(|p| std::fs::read(p).ok())
-        .unwrap_or_else(|| include_bytes!("../assets/fonts/AdwaitaSans-Bold.ttf").to_vec());
-    fonts.font_data.insert("bold".into(), std::sync::Arc::new(egui::FontData::from_owned(bold)));
+    let bold = if mac {
+        crate::text::ui_font(true)
+    } else {
+        fc(&format!("{family}:bold")).filter(|p| Some(p) != regular.as_ref()).as_ref().and_then(read)
+    }
+    .unwrap_or_else(|| (include_bytes!("../assets/fonts/AdwaitaSans-Bold.ttf").to_vec(), 0));
+    fonts.font_data.insert("bold".into(), data(bold));
     let mut chain = vec!["bold".to_string()];
     chain.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(egui::FontFamily::Name("bold".into()), chain);

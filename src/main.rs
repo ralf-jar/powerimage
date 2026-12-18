@@ -99,6 +99,8 @@ const HANDLES: [(f32, f32); 8] = [
 type DialogDone = Box<dyn FnOnce(&mut App) + Send>;
 
 const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+/// Lo que acepta Abrir: imágenes y PDF de una página.
+const OPEN_EXTS: [&str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "pdf"];
 
 fn px_to_cm(px: u32, dpi: f32) -> f32 {
     px as f32 / dpi.max(1.0) * 2.54
@@ -777,7 +779,43 @@ impl App {
         self.tex.clear();
     }
 
+    /// Un PDF de una página se vuelve un lienzo nuevo con el tamaño de la página (lo que hubiera
+    /// se recupera con deshacer). Sin ruta: guardar pregunta dónde, para no pisar el original.
+    fn open_pdf(&mut self, p: &std::path::Path) {
+        let dpi = self.settings.dpi;
+        let img = match pdf::read(p, dpi) {
+            Ok(img) => img,
+            Err(e) => {
+                self.status = format!("No se pudo abrir {}: {e}", p.display());
+                return;
+            }
+        };
+        let was_empty = self.doc.objects.is_empty();
+        let (w, h) = img.dimensions();
+        self.new_doc();
+        let o = Object::new(Kind::Image {
+            src: std::sync::Arc::new(img),
+            rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32)),
+        });
+        self.doc.w = w;
+        self.doc.h = h;
+        self.selected = Some(o.id);
+        self.doc.objects.push(o);
+        self.tool = Tool::Select;
+        self.crop = None;
+        // El formato es el del PDF aunque después se borre la página y se pegue otra cosa.
+        self.canvas_manual = true;
+        if was_empty {
+            self.undo.clear();
+            self.dirty = false;
+        }
+        self.status = format!("PDF de {:.2} × {:.2} cm a {dpi:.0} ppp ({w}×{h} px)", px_to_cm(w, dpi), px_to_cm(h, dpi));
+    }
+
     fn open_path(&mut self, p: PathBuf) {
+        if pdf::is_pdf(&p) {
+            return self.open_pdf(&p);
+        }
         match image::open(&p) {
             Ok(img) => {
                 let was_empty = self.doc.objects.is_empty();
@@ -840,11 +878,11 @@ impl App {
         }
     }
 
-    fn pick_images(ctx: &egui::Context, app: &mut App, done: impl FnOnce(&mut App, Vec<PathBuf>) + Send + 'static) {
+    fn pick_files(ctx: &egui::Context, app: &mut App, filter: &'static str, exts: &'static [&'static str], done: impl FnOnce(&mut App, Vec<PathBuf>) + Send + 'static) {
         app.run_dialog(
             ctx,
-            || {
-                pollster::block_on(rfd::AsyncFileDialog::new().add_filter("Imágenes", &IMAGE_EXTS).pick_files())
+            move || {
+                pollster::block_on(rfd::AsyncFileDialog::new().add_filter(filter, exts).pick_files())
                     .unwrap_or_default()
                     .into_iter()
                     .map(|h| h.path().to_path_buf())
@@ -1014,7 +1052,7 @@ impl App {
     }
 
     fn save_to(&mut self, p: PathBuf) {
-        let pdf = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let pdf = pdf::is_pdf(&p);
         let res = if pdf {
             pdf::write(&p, &self.doc.export(), self.settings.dpi).map_err(|e| e.to_string())
         } else {
@@ -1038,11 +1076,7 @@ impl App {
         self.run_dialog(
             ctx,
             || {
-                let dir = std::process::Command::new("xdg-user-dir")
-                    .arg("PICTURES")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                let dir = user_dir("PICTURES");
                 let mut d = rfd::AsyncFileDialog::new()
                     .add_filter("PNG", &["png"])
                     .add_filter("PDF (tamaño de impresión)", &["pdf"])
@@ -1074,11 +1108,7 @@ impl App {
         self.run_dialog(
             ctx,
             move || {
-                let dir = std::process::Command::new("xdg-user-dir")
-                    .arg("DOCUMENTS")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+                let dir = user_dir("DOCUMENTS");
                 let mut d = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name);
                 if let Some(dir) = dir {
                     d = d.set_directory(dir);
@@ -2855,7 +2885,7 @@ impl App {
         });
         match act {
             Some("new") => self.new_doc(),
-            Some("open") => Self::pick_images(ui.ctx(), self, |app, ps| {
+            Some("open") => Self::pick_files(ui.ctx(), self, "Imágenes y PDF", &OPEN_EXTS, |app, ps| {
                 for p in ps {
                     app.open_path(p);
                 }
@@ -4005,10 +4035,7 @@ impl App {
 
     fn browser_panel(&mut self, ui: &mut egui::Ui) {
         let pal = self.theme;
-        let root = self.settings.browse_dir.clone().or_else(|| {
-            let d = std::process::Command::new("xdg-user-dir").arg("PICTURES").output().ok()?;
-            Some(PathBuf::from(String::from_utf8_lossy(&d.stdout).trim())).filter(|p| p.is_dir())
-        });
+        let root = self.settings.browse_dir.clone().or_else(|| user_dir("PICTURES").filter(|p| p.is_dir()));
         // Carpeta actual: una subcarpeta de la principal, o la principal.
         let cwd = self.browser.cwd.clone().filter(|c| c.is_dir() && root.as_ref().is_some_and(|r| c.starts_with(r))).or(root.clone());
         let mut pick = false;
@@ -4368,7 +4395,7 @@ impl App {
             }
         });
         if add {
-            Self::pick_images(ui.ctx(), self, |app, ps| {
+            Self::pick_files(ui.ctx(), self, "Imágenes", &IMAGE_EXTS, |app, ps| {
                 for p in ps {
                     if let Err(e) = app.settings.add_watermark(&p) {
                         app.status = e;
@@ -4931,6 +4958,16 @@ impl eframe::App for App {
     }
 }
 
+/// Carpeta del usuario: "PICTURES" o "DOCUMENTS" (en macOS no hay xdg-user-dir, pero son fijas).
+fn user_dir(name: &str) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let folder = if name == "PICTURES" { "Pictures" } else { "Documents" };
+        return Some(PathBuf::from(std::env::var_os("HOME")?).join(folder));
+    }
+    let o = std::process::Command::new("xdg-user-dir").arg(name).output().ok()?;
+    Some(PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+}
+
 fn main() -> eframe::Result {
     // Nombre del proceso (pestaña Procesos del dashboard, prefijo ff- como el resto).
     let _ = std::fs::write("/proc/self/comm", "ff-powerimage");
@@ -4956,7 +4993,8 @@ fn main() -> eframe::Result {
             for p in paths {
                 app.open_path(p);
             }
-            if viewer {
+            // Si no se pudo abrir nada, el editor normal deja ver el motivo en la barra de estado.
+            if viewer && !app.doc.objects.is_empty() {
                 app.viewer = true;
                 app.selected = None;
                 app.status.clear();
@@ -5559,6 +5597,53 @@ mod tests {
     }
 
     #[test]
+    fn single_page_pdf_becomes_canvas() {
+        let dir = std::env::temp_dir().join(format!("powerimage-openpdf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Carta: mitad izquierda roja, derecha transparente (en papel, blanca).
+        let img = image::RgbaImage::from_fn(850, 1100, |x, _| image::Rgba(if x < 425 { [255, 0, 0, 255] } else { [0; 4] }));
+        let one = dir.join("carta.PDF");
+        pdf::write(&one, &img, 100.0).unwrap();
+
+        let mut app = App::new(None);
+        app.settings.dpi = 150.0;
+        app.open_path(one.clone());
+        assert_eq!((app.doc.w, app.doc.h), (1275, 1650), "{}", app.status);
+        let out = app.doc.export();
+        assert_eq!(out.get_pixel(300, 800).0, [255, 0, 0, 255]);
+        assert_eq!(out.get_pixel(1000, 800).0, [255, 255, 255, 255]);
+        assert!(app.path.is_none() && !app.dirty, "guardar no debe pisar el PDF original");
+
+        // Con algo abierto: lienzo nuevo, y deshacer recupera lo anterior.
+        let mut app = App::new(None);
+        app.settings.dpi = 100.0;
+        app.add_image(image::RgbaImage::from_pixel(40, 30, image::Rgba([0, 0, 255, 255])));
+        app.open_path(one.clone());
+        assert_eq!((app.doc.w, app.doc.h, app.doc.objects.len()), (850, 1100, 1));
+        app.undo();
+        assert_eq!((app.doc.w, app.doc.h), (40, 30));
+
+        // Varias páginas o basura: se avisa y no se toca nada.
+        let raw = std::fs::read(&one).unwrap();
+        let find = |pat: &[u8]| raw.windows(pat.len()).position(|w| w == pat).unwrap();
+        let mut two = raw.clone();
+        let at = find(b"/Kids [3 0 R] /Count 1 ");
+        two.splice(at..at + 23, *b"/Kids [3 0 R 7 0 R] /Count 2 ");
+        let at = two.windows(5).position(|w| w == b"xref\n").unwrap();
+        two.splice(at..at, *b"7 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>\nendobj\n");
+        let many = dir.join("dos.pdf");
+        std::fs::write(&many, two).unwrap();
+        app.open_path(many);
+        assert!(app.status.contains("2 páginas"), "{}", app.status);
+        let bad = dir.join("malo.pdf");
+        std::fs::write(&bad, b"hola").unwrap();
+        app.open_path(bad);
+        assert!(app.status.contains("No se pudo abrir"), "{}", app.status);
+        assert_eq!((app.doc.w, app.doc.h), (40, 30));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn crop_hides_filters_and_shows_crop_button() {
         fn texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
             match shape {
@@ -5579,12 +5664,13 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1600.0))),
                     ..Default::default()
                 };
-                let out = ctx.run_ui(input, |ui| {
+                let mut out = ctx.run_ui(input, |ui| {
                     if app.icons.is_none() {
                         app.icons = Some(icons::Icons::load(ui.ctx()));
                     }
                     app.panels(ui);
                 });
+                out.textures_delta.clear();
                 found.clear();
                 out.shapes.iter().for_each(|c| texts(&c.shape, &mut found));
             }

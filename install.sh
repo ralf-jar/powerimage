@@ -29,7 +29,7 @@ Icon=powerimage
 Terminal=false
 Categories=Graphics;2DGraphics;
 StartupWMClass=powerimage
-MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;
+MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;application/pdf;
 DESKTOP
 	update-desktop-database "$data/applications" 2>/dev/null || true
 	echo "Instalado: ff-powerimage en ~/.cargo/bin y powerimage.desktop en $data/applications"

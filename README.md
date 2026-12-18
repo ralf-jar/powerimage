@@ -51,4 +51,5 @@ Queda en Aplicaciones como PowerImage y aparece en "Abrir con" de Finder.
 ## Notas
 
 - En Linux toma los colores y el redondeo de shb3r-dots; en macOS usa un tema grafito.
+- Abre PDF de una sola página: el lienzo toma el tamaño de la página, a la resolución de la tarjeta Lienzo. La página entra como imagen (su texto no es editable).
 - El escalado con IA necesita `realesrgan-ncnn-vulkan`.

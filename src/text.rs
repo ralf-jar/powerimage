@@ -1,97 +1,167 @@
-//! Texto con las fuentes instaladas (fc-list). Las letras se convierten en trazos vectoriales
+//! Texto con las fuentes instaladas (fc-list; en macOS, fontdb). Las letras se convierten en trazos vectoriales
 //! (ab_glyph → tiny-skia), así el contorno, la negrita sintética y la sombra salen limpios.
 
 use crate::doc::{Align, Kind, Object, TextStyle};
-use ab_glyph::{Font, FontVec, OutlineCurve, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, FontVec, GlyphId, OutlineCurve, PxScale, ScaleFont};
 use eframe::egui::{Rect, Vec2};
-use resvg::tiny_skia as sk;
+use resvg::{tiny_skia as sk, usvg::fontdb};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Una fuente dentro de un archivo (los .ttc traen varias; el índice dice cuál).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FaceFile {
+    path: String,
+    index: u32,
+}
 
 /// Archivos de una familia por estilo.
 #[derive(Default, Clone)]
 pub struct Faces {
-    regular: Option<String>,
-    bold: Option<String>,
-    italic: Option<String>,
-    bold_italic: Option<String>,
+    regular: Option<FaceFile>,
+    bold: Option<FaceFile>,
+    italic: Option<FaceFile>,
+    bold_italic: Option<FaceFile>,
+}
+
+/// (familia, estilo, archivo) de cada fuente según fontconfig.
+fn fontconfig_faces() -> Vec<(String, String, FaceFile)> {
+    let out = std::process::Command::new("fc-list")
+        .args(["--format", "%{family[0]}|%{style[0]}|%{file}\n"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    out.lines()
+        .filter_map(|line| {
+            let mut it = line.splitn(3, '|');
+            let (fam, style, file) = (it.next()?, it.next()?, it.next()?);
+            let lower_file = file.to_lowercase();
+            (lower_file.ends_with(".ttf") || lower_file.ends_with(".otf")).then(|| {
+                let file = FaceFile { path: file.to_string(), index: 0 };
+                (fam.trim().to_string(), style.to_string(), file)
+            })
+        })
+        .collect()
+}
+
+/// Lo mismo leyendo las carpetas de fuentes del sistema, sin fontconfig (macOS no lo trae).
+/// Incluye los .ttc, que es como vienen casi todas las fuentes de macOS.
+fn scanned_faces() -> Vec<(String, String, FaceFile)> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    db.faces()
+        .filter_map(|info| {
+            let (fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _)) = &info.source else {
+                return None;
+            };
+            let family = info.families.first()?.0.trim();
+            // Las que empiezan con punto son internas de macOS (.SF NS, .Apple…).
+            if family.is_empty() || family.starts_with('.') {
+                return None;
+            }
+            if !db.with_face_data(info.id, has_outlines)? {
+                return None;
+            }
+            let file = FaceFile { path: path.to_str()?.to_string(), index: info.index };
+            Some((family.to_string(), style_name(info), file))
+        })
+        .collect()
+}
+
+/// ¿Trae letras en trazos? Las de emoji a color y algunas de Apple no, y saldrían invisibles.
+fn has_outlines(data: &[u8], index: u32) -> bool {
+    FontRef::try_from_slice_and_index(data, index)
+        .is_ok_and(|f| (0..f.glyph_count().min(300) as u16).any(|g| f.outline(GlyphId(g)).is_some()))
+}
+
+/// Nombre de estilo como los de fontconfig, a partir del peso, ancho e inclinación.
+fn style_name(info: &fontdb::FaceInfo) -> String {
+    let weight = match info.weight.0 {
+        0..=350 => "light",
+        351..=450 => "",
+        451..=550 => "medium",
+        551..=650 => "semi bold",
+        651..=750 => "bold",
+        _ => "extra bold",
+    };
+    let width = if info.stretch == fontdb::Stretch::Normal { "" } else { "condensed" };
+    let slant = if info.style == fontdb::Style::Normal { "" } else { "italic" };
+    let name = [width, weight, slant].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+    if name.is_empty() { "regular".into() } else { name }
 }
 
 /// Familias instaladas, en orden alfabético.
 pub fn families() -> &'static Vec<(String, Faces)> {
     static LIST: OnceLock<Vec<(String, Faces)>> = OnceLock::new();
     LIST.get_or_init(|| {
-        let out = std::process::Command::new("fc-list")
-            .args(["--format", "%{family[0]}|%{style[0]}|%{file}\n"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        // (familia) → (puntaje, archivo) por cada uno de los 4 estilos.
-        let mut best: HashMap<String, [(i32, String); 4]> = HashMap::new();
-        for line in out.lines() {
-            let mut it = line.splitn(3, '|');
-            let (Some(fam), Some(style), Some(file)) = (it.next(), it.next(), it.next()) else {
-                continue;
-            };
-            let lower_file = file.to_lowercase();
-            if !(lower_file.ends_with(".ttf") || lower_file.ends_with(".otf")) {
-                continue;
-            }
-            let st = style.to_lowercase();
-            let italic = st.contains("italic") || st.contains("oblique");
-            let bold = st.contains("bold") || st.contains("black") || st.contains("heavy");
-            let slot = match (bold, italic) {
-                (false, false) => 0,
-                (true, false) => 1,
-                (false, true) => 2,
-                (true, true) => 3,
-            };
-            // Lo más "normal" dentro de cada estilo gana (Bold antes que ExtraBold, etc.).
-            let score = match st.as_str() {
-                "regular" | "book" | "normal" | "roman" | "bold" | "italic" | "bold italic"
-                | "oblique" | "bold oblique" => 10,
-                "medium" | "medium italic" => 6,
-                _ if st.contains("semi") || st.contains("demi") => 4,
-                _ if st.contains("extra")
-                    || st.contains("ultra")
-                    || st.contains("light")
-                    || st.contains("thin")
-                    || st.contains("condensed") =>
-                {
-                    1
-                }
-                _ => 3,
-            };
-            let e = best
-                .entry(fam.trim().to_string())
-                .or_insert_with(|| std::array::from_fn(|_| (-1, String::new())));
-            if score > e[slot].0 {
-                e[slot] = (score, file.to_string());
-            }
+        // En macOS ni se intenta fc-list: si está (Homebrew), no ve las mismas fuentes.
+        let mut found = if cfg!(target_os = "macos") { Vec::new() } else { fontconfig_faces() };
+        if found.is_empty() {
+            found = scanned_faces();
         }
-        let mut v: Vec<_> = best
-            .into_iter()
-            .map(|(f, slots)| {
-                let get = |i: usize| (slots[i].0 >= 0).then(|| slots[i].1.clone());
-                (
-                    f,
-                    Faces {
-                        regular: get(0),
-                        bold: get(1),
-                        italic: get(2),
-                        bold_italic: get(3),
-                    },
-                )
-            })
-            .collect();
-        v.sort_by_key(|(f, _)| f.to_lowercase());
-        v
+        group(found)
     })
+}
+
+/// Agrupa por familia y elige el mejor archivo para cada estilo.
+fn group(found: Vec<(String, String, FaceFile)>) -> Vec<(String, Faces)> {
+    // (familia) → (puntaje, archivo) por cada uno de los 4 estilos.
+    let mut best: HashMap<String, [(i32, Option<FaceFile>); 4]> = HashMap::new();
+    for (fam, style, file) in found {
+        let st = style.to_lowercase();
+        let italic = st.contains("italic") || st.contains("oblique");
+        let bold = st.contains("bold") || st.contains("black") || st.contains("heavy");
+        let slot = match (bold, italic) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (true, true) => 3,
+        };
+        // Lo más "normal" dentro de cada estilo gana (Bold antes que ExtraBold, etc.).
+        let score = match st.as_str() {
+            "regular" | "book" | "normal" | "roman" | "bold" | "italic" | "bold italic"
+            | "oblique" | "bold oblique" => 10,
+            "medium" | "medium italic" => 6,
+            _ if st.contains("semi") || st.contains("demi") => 4,
+            _ if st.contains("extra")
+                || st.contains("ultra")
+                || st.contains("light")
+                || st.contains("thin")
+                || st.contains("condensed") =>
+            {
+                1
+            }
+            _ => 3,
+        };
+        let e = best
+            .entry(fam)
+            .or_insert_with(|| std::array::from_fn(|_| (-1, None)));
+        if score > e[slot].0 {
+            e[slot] = (score, Some(file));
+        }
+    }
+    let mut v: Vec<_> = best
+        .into_iter()
+        .map(|(f, slots)| {
+            let get = |i: usize| slots[i].1.clone();
+            (
+                f,
+                Faces {
+                    regular: get(0),
+                    bold: get(1),
+                    italic: get(2),
+                    bold_italic: get(3),
+                },
+            )
+        })
+        .collect();
+    v.sort_by_key(|(f, _)| f.to_lowercase());
+    v
 }
 
 pub fn default_family() -> String {
     let fams = families();
-    for want in ["Adwaita Sans", "Noto Sans", "DejaVu Sans"] {
+    for want in ["Adwaita Sans", "Noto Sans", "DejaVu Sans", "Helvetica Neue", "Helvetica", "Arial"] {
         if fams.iter().any(|(f, _)| f == want) {
             return want.into();
         }
@@ -99,18 +169,26 @@ pub fn default_family() -> String {
     fams.first().map(|(f, _)| f.clone()).unwrap_or_default()
 }
 
-fn load(path: &str) -> Option<Arc<FontVec>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<FontVec>>>>> = OnceLock::new();
+fn load(file: &FaceFile) -> Option<Arc<FontVec>> {
+    static CACHE: OnceLock<Mutex<HashMap<FaceFile, Option<Arc<FontVec>>>>> = OnceLock::new();
     let mut c = CACHE.get_or_init(Default::default).lock().unwrap();
-    if let Some(f) = c.get(path) {
+    if let Some(f) = c.get(file) {
         return f.clone();
     }
-    let f = std::fs::read(path)
+    let f = std::fs::read(&file.path)
         .ok()
-        .and_then(|b| FontVec::try_from_vec(b).ok())
+        .and_then(|b| FontVec::try_from_vec_and_index(b, file.index).ok())
         .map(Arc::new);
-    c.insert(path.to_string(), f.clone());
+    c.insert(file.clone(), f.clone());
     f
+}
+
+/// Bytes e índice de la fuente de la interfaz en macOS (regular o negrita).
+pub fn ui_font(bold: bool) -> Option<(Vec<u8>, u32)> {
+    let want = default_family();
+    let faces = &families().iter().find(|(f, _)| *f == want)?.1;
+    let file = if bold { &faces.bold } else { &faces.regular }.as_ref()?;
+    Some((std::fs::read(&file.path).ok()?, file.index))
 }
 
 /// Fuente para el estilo pedido + si hay que simular negrita / itálica.
@@ -120,7 +198,7 @@ fn face(family: &str, bold: bool, italic: bool) -> Option<(Arc<FontVec>, bool, b
         .find(|(f, _)| f == family)
         .map(|(_, x)| x.clone())
         .unwrap_or_default();
-    let tries: [(&Option<String>, bool, bool); 4] = match (bold, italic) {
+    let tries: [(&Option<FaceFile>, bool, bool); 4] = match (bold, italic) {
         (false, false) => [
             (&faces.regular, false, false),
             (&faces.bold, false, false),
@@ -148,7 +226,7 @@ fn face(family: &str, bold: bool, italic: bool) -> Option<(Arc<FontVec>, bool, b
     };
     tries
         .into_iter()
-        .find_map(|(path, sb, si)| path.as_deref().and_then(load).map(|f| (f, sb, si)))
+        .find_map(|(path, sb, si)| path.as_ref().and_then(load).map(|f| (f, sb, si)))
 }
 
 struct Layout {
@@ -364,4 +442,34 @@ pub fn render(o: &Object) -> Option<(sk::Pixmap, Rect)> {
         pix,
         Rect::from_min_size(origin, Vec2::new(pw as f32, ph as f32)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_without_fontconfig_finds_usable_fonts() {
+        let found = scanned_faces();
+        if found.is_empty() {
+            return; // máquina sin fuentes
+        }
+        // Cada fuente listada se puede abrir con su índice, también las de un .ttc.
+        for (fam, _, file) in found.iter().filter(|(_, _, f)| f.index > 0).take(5).chain(found.iter().take(5)) {
+            assert!(load(file).is_some(), "{fam}: {} #{}", file.path, file.index);
+        }
+        assert!(group(found).iter().all(|(f, _)| !f.starts_with('.')));
+    }
+
+    #[test]
+    fn group_keeps_the_plainest_face_and_its_index() {
+        let f = |index| FaceFile { path: "Helvetica.ttc".into(), index };
+        let found = [("light", 0), ("regular", 1), ("extra bold", 2), ("bold", 3), ("italic", 4)]
+            .map(|(st, i)| ("Helvetica".to_string(), st.to_string(), f(i)));
+        let g = group(found.to_vec());
+        assert_eq!(g.len(), 1);
+        let faces = &g[0].1;
+        assert!(faces.regular == Some(f(1)) && faces.bold == Some(f(3)) && faces.italic == Some(f(4)));
+        assert!(faces.bold_italic.is_none());
+    }
 }

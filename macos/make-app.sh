@@ -42,7 +42,7 @@ $pb -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Editor" "$plist"
 $pb -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate" "$plist"
 $pb -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$plist"
 i=0
-for uti in public.png public.jpeg org.webmproject.webp com.compuserve.gif com.microsoft.bmp; do
+for uti in public.png public.jpeg org.webmproject.webp com.compuserve.gif com.microsoft.bmp com.adobe.pdf; do
 	$pb -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:$i string $uti" "$plist"
 	i=$((i + 1))
 done

@@ -1,4 +1,5 @@
-//! PDF de una página con la imagen a su tamaño físico (pixeles ÷ ppp), para imprimir sin escalar.
+//! PDF de una página con la imagen a su tamaño físico (pixeles ÷ ppp), para imprimir sin escalar,
+//! y lo contrario: un PDF de una página convertido en imagen a ese mismo tamaño.
 
 use std::io::Write;
 
@@ -9,6 +10,48 @@ fn deflate(data: &[u8]) -> Vec<u8> {
 /// Tamaño en puntos PDF (1/72 de pulgada) de `px` pixeles a `dpi` pixeles por pulgada.
 pub fn points(px: u32, dpi: f32) -> f32 {
     px as f32 / dpi.max(1.0) * 72.0
+}
+
+/// Lado máximo del lienzo (el mismo tope que en la tarjeta Lienzo).
+const MAX_SIDE: f32 = 16384.0;
+
+pub fn is_pdf(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// Dibuja la única página de un PDF sobre blanco, a `dpi` pixeles por pulgada.
+pub fn read(path: &std::path::Path, dpi: f32) -> Result<image::RgbaImage, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    // Un PDF dañado no debe tumbar el programa con el trabajo abierto.
+    std::panic::catch_unwind(|| render(data, dpi)).unwrap_or_else(|_| Err("el PDF está dañado o no es compatible".into()))
+}
+
+fn render(data: Vec<u8>, dpi: f32) -> Result<image::RgbaImage, String> {
+    use hayro::hayro_syntax::{LoadPdfError, Pdf};
+    let pdf = Pdf::new(data).map_err(|e| match e {
+        LoadPdfError::Decryption(_) => "el PDF está protegido con contraseña".to_string(),
+        LoadPdfError::Invalid => "no es un PDF válido".to_string(),
+    })?;
+    let pages = pdf.pages();
+    if pages.len() != 1 {
+        return Err(format!("tiene {} páginas y solo se abren PDF de una", pages.len()));
+    }
+    let page = &pages[0];
+    let (wpt, hpt) = page.render_dimensions();
+    let px = |pt: f32| (pt / 72.0 * dpi).round().max(1.0);
+    let (w, h) = (px(wpt), px(hpt));
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return Err(format!("a {dpi:.0} ppp mediría {w:.0}×{h:.0} px; baja la resolución en la tarjeta Lienzo"));
+    }
+    // hayro trunca el tamaño: el pelito extra evita perder un pixel por redondeo.
+    let settings = hayro::PixmapSettings {
+        x_scale: (w + 0.05) / wpt,
+        y_scale: (h + 0.05) / hpt,
+        bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+    };
+    let pix = hayro::render(page, &hayro::RenderCache::new(), &Default::default(), &Default::default(), &settings);
+    let (w, h) = (pix.width() as u32, pix.height() as u32);
+    image::RgbaImage::from_raw(w, h, pix.data_as_u8_slice().to_vec()).ok_or_else(|| "no se pudo dibujar la página".into())
 }
 
 pub fn write(path: &std::path::Path, img: &image::RgbaImage, dpi: f32) -> std::io::Result<()> {
