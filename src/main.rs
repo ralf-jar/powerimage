@@ -9,6 +9,7 @@ mod text;
 mod theme;
 
 use doc::{Align, Clip, Doc, Effects, Filters, Kind, Object, Rgba, Shadow, ShapeKind, StrokePath, TextStyle};
+use eframe::egui::emath::GuiRounding as _;
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1608,10 +1609,12 @@ impl App {
             }
         }
 
-        let canvas_rect = self.rect_to_screen(Rect::from_min_size(
-            Pos2::ZERO,
-            Vec2::new(self.doc.w as f32, self.doc.h as f32),
-        ));
+        // Lienzo y capas en pixeles enteros de la pantalla: a medio pixel, el recorte de las capas se
+        // redondea distinto que la cuadrícula y se asomaba una línea de ella en la orilla.
+        let ppp = ctx.pixels_per_point();
+        let canvas_rect = self
+            .rect_to_screen(Rect::from_min_size(Pos2::ZERO, Vec2::new(self.doc.w as f32, self.doc.h as f32)))
+            .round_to_pixels(ppp);
         painter.rect_filled(canvas_rect.expand(1.0), 0.0, Color32::from_black_alpha(90));
         if self.checker.is_none() {
             let img = egui::ColorImage::from_rgb(
@@ -1645,7 +1648,7 @@ impl App {
         let clipped = painter.with_clip_rect(canvas_rect.intersect(resp.rect));
         for o in &objs {
             if let Some((tid, r)) = self.texture(&ctx, o) {
-                let sr = self.rect_to_screen(r);
+                let sr = self.rect_to_screen(r).round_to_pixels(ppp);
                 let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                 if !canvas_rect.contains_rect(sr) {
                     painter.image(tid, sr, uv, Color32::from_white_alpha(70));
@@ -5157,6 +5160,43 @@ mod tests {
             }
             let gone = doc::rotate_point(Pos2::new(250.0, 200.0), center, angle);
             assert_eq!(after.get_pixel(gone.x as u32, gone.y as u32).0, [255, 255, 255, 255]);
+        }
+    }
+
+    /// La imagen tapa por completo la cuadrícula de transparencia, caiga donde caiga en la pantalla
+    /// (se veía una línea de 1 px cuando la orilla quedaba a medio pixel).
+    #[test]
+    fn opaque_image_covers_the_checker() {
+        for ppp in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(None);
+            app.viewer = true;
+            app.add_image(image::RgbaImage::from_pixel(253, 102, image::Rgba([9, 9, 9, 255])));
+            let mut bad = vec![];
+            for n in 0..40 {
+                // Solo al abrir: después la ventana cambia de tamaño y la imagen puede quedar a medio pixel.
+                app.fit_pending = n == 0;
+                let size = Vec2::new(500.0 + n as f32, 460.0 + (n / 3) as f32) / ppp;
+                let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(input, |ui| app.canvas_ui(ui));
+                out.textures_delta.clear();
+                assert_eq!(ctx.pixels_per_point(), ppp);
+                // Pixeles físicos que pinta cada textura: centro adentro de la malla y del recorte.
+                let mut area = HashMap::new();
+                for p in ctx.tessellate(out.shapes, ppp) {
+                    let egui::epaint::Primitive::Mesh(m) = p.primitive else { continue };
+                    let b = m.calc_bounds() * ppp;
+                    let c = p.clip_rect * ppp;
+                    let px = |lo: f32, hi: f32, clo: f32, chi: f32| ((lo - 0.5).ceil().max(clo.round()), (hi - 0.5).ceil().min(chi.round()));
+                    area.insert(m.texture_id, (px(b.min.x, b.max.x, c.min.x, c.max.x), px(b.min.y, b.max.y, c.min.y, c.max.y)));
+                }
+                let (checker, img) = (area[&app.checker.as_ref().unwrap().id()], area[&app.tex.values().next().unwrap().1.id()]);
+                if checker != img {
+                    bad.push((n, checker, img));
+                }
+            }
+            assert!(bad.is_empty(), "a {ppp}x se asoma la cuadrícula en {} de 40: {:?}", bad.len(), bad[0]);
         }
     }
 
