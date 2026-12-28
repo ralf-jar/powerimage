@@ -52,4 +52,6 @@ Queda en Aplicaciones como PowerImage y aparece en "Abrir con" de Finder.
 
 - En Linux toma los colores y el redondeo de shb3r-dots; en macOS usa un tema grafito.
 - Abre PDF de una sola página: el lienzo toma el tamaño de la página, a la resolución de la tarjeta Lienzo. La página entra como imagen (su texto no es editable).
+- "Guardar como proyecto" crea un archivo `.powerimage` con todas las capas editables. "Guardar como copia" escribe un archivo aparte junto al original.
+- "Guardar copia con peso máximo" reduce la imagen lo necesario para no pasar de los KB indicados (PNG o JPEG).
 - El escalado con IA necesita `realesrgan-ncnn-vulkan`.
