@@ -16,6 +16,8 @@ const RAW: &[(&str, &[u8])] = &[
     ("copy", include_bytes!("../assets/icons/copy.svg")),
     ("delete", include_bytes!("../assets/icons/delete.svg")),
     ("save", include_bytes!("../assets/icons/save.svg")),
+    ("save-copy", include_bytes!("../assets/icons/save-copy.svg")),
+    ("project", include_bytes!("../assets/icons/project.svg")),
     ("shrink", include_bytes!("../assets/icons/shrink.svg")),
     ("pdf", include_bytes!("../assets/icons/pdf.svg")),
     ("open", include_bytes!("../assets/icons/open.svg")),

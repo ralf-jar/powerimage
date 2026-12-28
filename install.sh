@@ -17,6 +17,8 @@ Linux)
 	cargo install --path .
 	data="${XDG_DATA_HOME:-$HOME/.local/share}"
 	install -Dm644 assets/powerimage.png "$data/icons/hicolor/128x128/apps/powerimage.png"
+	install -Dm644 assets/mime/powerimage.xml "$data/mime/packages/powerimage.xml"
+	update-mime-database "$data/mime" 2>/dev/null || true
 	mkdir -p "$data/applications"
 	cat > "$data/applications/powerimage.desktop" <<DESKTOP
 [Desktop Entry]
@@ -29,7 +31,7 @@ Icon=powerimage
 Terminal=false
 Categories=Graphics;2DGraphics;
 StartupWMClass=powerimage
-MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;application/pdf;
+MimeType=image/png;image/jpeg;image/webp;image/gif;image/bmp;application/pdf;application/x-powerimage;
 DESKTOP
 	update-desktop-database "$data/applications" 2>/dev/null || true
 	echo "Instalado: ff-powerimage en ~/.cargo/bin y powerimage.desktop en $data/applications"

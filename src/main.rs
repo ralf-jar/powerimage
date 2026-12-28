@@ -5,6 +5,7 @@ mod fit_size;
 mod icons;
 mod marks;
 mod pdf;
+mod project;
 mod settings;
 mod text;
 mod theme;
@@ -101,8 +102,8 @@ const HANDLES: [(f32, f32); 8] = [
 type DialogDone = Box<dyn FnOnce(&mut App) + Send>;
 
 const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
-/// Lo que acepta Abrir: imágenes y PDF de una página.
-const OPEN_EXTS: [&str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "pdf"];
+/// Lo que acepta Abrir: imágenes, PDF de una página y proyectos.
+const OPEN_EXTS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "pdf", project::EXT];
 
 fn px_to_cm(px: u32, dpi: f32) -> f32 {
     px as f32 / dpi.max(1.0) * 2.54
@@ -187,6 +188,8 @@ struct Picker {
 struct App {
     doc: Doc,
     path: Option<PathBuf>,
+    /// Lienzo (`Doc::uid`) al que pertenece `path`.
+    path_doc: u64,
     dirty: bool,
     undo: Vec<Doc>,
     redo: Vec<Doc>,
@@ -278,6 +281,7 @@ impl App {
         let mut app = Self {
             doc: Doc::default(),
             path: None,
+            path_doc: 0,
             dirty: false,
             undo: vec![],
             redo: vec![],
@@ -391,6 +395,10 @@ impl App {
         self.dirty = true;
         // Las revisiones pueden repetirse entre versiones: se rearman todas las texturas.
         self.tex.clear();
+        // Deshacer regresó a un lienzo anterior: Guardar no debe pisar el archivo del otro.
+        if self.doc.uid != self.path_doc {
+            self.path = None;
+        }
         if self.selected.is_some_and(|id| self.obj(id).is_none()) {
             self.selected = None;
         }
@@ -822,7 +830,41 @@ impl App {
         self.status = format!("PDF de {:.2} × {:.2} cm a {dpi:.0} ppp ({w}×{h} px)", px_to_cm(w, dpi), px_to_cm(h, dpi));
     }
 
+    /// Un proyecto reemplaza el lienzo (lo que hubiera se recupera con deshacer) y Guardar lo actualiza.
+    fn open_project(&mut self, p: PathBuf) {
+        let (doc, manual) = match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|d| project::decode(&d)) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = format!("No se pudo abrir {}: {e}", p.display());
+                return;
+            }
+        };
+        let was_empty = self.doc.objects.is_empty();
+        self.new_doc();
+        self.doc = doc;
+        self.canvas_manual = manual;
+        self.group.clear();
+        self.tool = Tool::Select;
+        self.crop = None;
+        self.viewer = false;
+        if was_empty {
+            self.undo.clear();
+        }
+        self.status = format!("Proyecto de {}×{} px con {} capas", self.doc.w, self.doc.h, self.doc.objects.len());
+        self.set_path(p);
+    }
+
+    /// El archivo en el que guarda Ctrl+S, ya igual al lienzo.
+    fn set_path(&mut self, p: PathBuf) {
+        self.path = Some(p);
+        self.path_doc = self.doc.uid;
+        self.dirty = false;
+    }
+
     fn open_path(&mut self, p: PathBuf) {
+        if project::is_project(&p) {
+            return self.open_project(p);
+        }
         if pdf::is_pdf(&p) {
             return self.open_pdf(&p);
         }
@@ -831,9 +873,8 @@ impl App {
                 let was_empty = self.doc.objects.is_empty();
                 self.add_image(img.to_rgba8());
                 if was_empty {
-                    self.path = Some(p.with_extension("png"));
+                    self.set_path(p.with_extension("png"));
                     self.undo.clear();
-                    self.dirty = false;
                 }
             }
             Err(e) => self.status = format!("No se pudo abrir {}: {e}", p.display()),
@@ -1063,16 +1104,23 @@ impl App {
 
     fn save_to(&mut self, p: PathBuf) {
         let pdf = pdf::is_pdf(&p);
-        let res = if pdf {
+        let to_project = project::is_project(&p);
+        let res = if to_project {
+            project::encode(&self.doc, self.canvas_manual).and_then(|b| fit_size::write(&p, &b))
+        } else if pdf {
             pdf::write(&p, &self.doc.export(), self.settings.dpi).map_err(|e| e.to_string())
         } else {
             self.doc.export().save(&p).map_err(|e| e.to_string())
         };
         match res {
             Ok(()) => {
+                // Sacar una imagen de un proyecto no lo reemplaza: Ctrl+S sigue guardando las capas.
+                if !to_project && self.path.as_deref().is_some_and(project::is_project) {
+                    self.status = format!("Exportado: {} (Ctrl+S sigue guardando el proyecto)", p.display());
+                    return;
+                }
                 self.status = format!("Guardado: {}", p.display());
-                self.path = Some(p);
-                self.dirty = false;
+                self.set_path(p);
             }
             Err(e) => self.status = format!("No se pudo guardar: {e}"),
         }
@@ -1103,6 +1151,42 @@ impl App {
                     }
                     app.save_to(p);
                 }
+            },
+        );
+    }
+
+    /// Guarda junto al original con otro nombre y sigue trabajando en la copia: el original ya no
+    /// se toca. Sin archivo abierto no hay original, así que pregunta dónde.
+    fn save_copy(&mut self, ctx: &egui::Context) {
+        match self.path.as_deref().map(copy_name) {
+            Some(p) => self.save_to(p),
+            None => self.save(ctx, true),
+        }
+    }
+
+    /// Proyecto editable (.powerimage) con todas las capas. Desde ahí Ctrl+S guarda el proyecto.
+    fn save_project(&mut self, ctx: &egui::Context) {
+        let name = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "proyecto".into());
+        let dir = self.path.as_ref().and_then(|p| p.parent()).filter(|d| d.is_dir()).map(|d| d.to_path_buf()).or_else(|| user_dir("PICTURES"));
+        self.run_dialog(
+            ctx,
+            move || {
+                let mut d = rfd::AsyncFileDialog::new()
+                    .add_filter("Proyecto de PowerImage", &[project::EXT])
+                    .set_file_name(format!("{name}.{}", project::EXT));
+                if let Some(dir) = dir {
+                    d = d.set_directory(dir);
+                }
+                pollster::block_on(d.save_file()).map(|h| h.path().to_path_buf())
+            },
+            |app, p| {
+                let Some(mut p) = p else { return };
+                if !project::is_project(&p) {
+                    let mut name = p.into_os_string();
+                    name.push(format!(".{}", project::EXT));
+                    p = name.into();
+                }
+                app.save_to(p);
             },
         );
     }
@@ -2847,12 +2931,14 @@ impl App {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (name, tip, en) in [
                 ("new", "Lienzo nuevo de 100×100", true),
-                ("open", "Abrir imagen…", true),
+                ("open", "Abrir imagen o proyecto…", true),
                 (
                     "save",
-                    "Guardar PNG (Ctrl+S · Ctrl+Shift+S: guardar como)",
+                    "Guardar (Ctrl+S · Ctrl+Shift+S: guardar como)",
                     true,
                 ),
+                ("save-copy", "Guardar como copia: archivo aparte junto al original, que ya no se toca", true),
+                ("project", "Guardar como proyecto: conserva las capas para seguir editándolas después", true),
                 ("pdf", "Exportar PDF al tamaño de impresión (cm y resolución en la tarjeta Lienzo)", true),
             ] {
                 if icons.button(ui, name, false, en, tip, &pal).clicked() {
@@ -2959,13 +3045,15 @@ impl App {
         });
         match act {
             Some("new") => self.new_doc(),
-            Some("open") => Self::pick_files(ui.ctx(), self, "Imágenes y PDF", &OPEN_EXTS, |app, ps| {
+            Some("open") => Self::pick_files(ui.ctx(), self, "Imágenes, PDF y proyectos", &OPEN_EXTS, |app, ps| {
                 for p in ps {
                     app.open_path(p);
                 }
             }),
             Some("save") => self.save(ui.ctx(), false),
             Some("pdf") => self.export_pdf(ui.ctx()),
+            Some("save-copy") => self.save_copy(ui.ctx()),
+            Some("project") => self.save_project(ui.ctx()),
             Some("shrink") => self.save_under_limit(ui.ctx()),
             Some("paste") => self.start_paste(ui.ctx()),
             Some("copy") => self.copy(),
@@ -4150,7 +4238,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let n = self.browser.entries.iter().filter(|e| !e.is_dir).count();
-                ui.label(egui::RichText::new(format!("{n} imágenes · doble clic: al lienzo · Ctrl+C: copiar")).small().color(pal.dim()));
+                ui.label(egui::RichText::new(format!("{n} imágenes · doble clic: pegar una copia · Ctrl+C: copiar")).small().color(pal.dim()));
             });
         });
         if pick {
@@ -4311,8 +4399,22 @@ impl App {
             self.browser.scroll = 0.0;
         }
         if let Some(p) = open {
-            self.open_path(p);
+            self.paste_file(&p);
             self.browser.focus = true;
+        }
+    }
+
+    /// Desde el explorador entra siempre una copia al lienzo, nunca se abre el archivo: con el lienzo
+    /// vacío se olvida cualquier ruta anterior, así Guardar pregunta dónde y no pisa el original.
+    fn paste_file(&mut self, p: &std::path::Path) {
+        match image::open(p) {
+            Ok(img) => {
+                if self.doc.objects.is_empty() && !self.path.as_deref().is_some_and(project::is_project) {
+                    self.path = None;
+                }
+                self.add_image(img.to_rgba8());
+            }
+            Err(e) => self.status = format!("No se pudo abrir {}: {e}", p.display()),
         }
     }
 
@@ -5033,6 +5135,22 @@ impl eframe::App for App {
     }
 }
 
+/// "foto.png" → "foto (copia).png", "foto (copia 2).png"…: el primero que no exista.
+fn copy_name(p: &std::path::Path) -> PathBuf {
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+    // Copia de una copia: sigue la numeración en vez de encimar "(copia) (copia)".
+    let base = match stem.rsplit_once(" (copia") {
+        Some((b, end)) if end.strip_suffix(')').is_some_and(|n| n.trim().chars().all(|c| c.is_ascii_digit())) => b,
+        _ => &stem,
+    };
+    let ext = p.extension().unwrap_or_default().to_string_lossy();
+    (1..)
+        .map(|n| if n == 1 { format!("{base} (copia).{ext}") } else { format!("{base} (copia {n}).{ext}") })
+        .map(|name| p.with_file_name(name))
+        .find(|p| !p.exists())
+        .unwrap()
+}
+
 /// Carpeta del usuario: "PICTURES" o "DOCUMENTS" (en macOS no hay xdg-user-dir, pero son fijas).
 fn user_dir(name: &str) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
@@ -5267,6 +5385,68 @@ mod tests {
             }
             assert!(bad.is_empty(), "a {ppp}x se asoma la cuadrícula en {} de 40: {:?}", bad.len(), bad[0]);
         }
+    }
+
+    /// La copia y el proyecto nunca tocan el original, y el proyecto se reabre con sus capas.
+    #[test]
+    fn copy_and_project_leave_the_original_alone() {
+        let dir = std::env::temp_dir().join(format!("powerimage-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("foto.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([0, 0, 255, 255])).save(&file).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(None);
+        app.open_path(file.clone());
+        app.doc.background = Some([255, 0, 0, 255]);
+        app.add_image(image::RgbaImage::from_pixel(10, 10, image::Rgba([0, 255, 0, 255])));
+        app.save_copy(&ctx);
+        assert_eq!(app.path, Some(dir.join("foto (copia).png")), "{}", app.status);
+        app.save(&ctx, false);
+        app.save_copy(&ctx);
+        assert_eq!(app.path, Some(dir.join("foto (copia 2).png")));
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        // Proyecto: Ctrl+S lo sigue actualizando aunque se saque un PNG.
+        let proj = dir.join("foto.powerimage");
+        app.save_to(proj.clone());
+        app.save_to(dir.join("salida.png"));
+        assert!(dir.join("salida.png").exists());
+        assert_eq!(app.path, Some(proj.clone()));
+        let want = app.doc.export();
+        // Reabierto sobre un lienzo con cosas: entran las capas y deshacer suelta el archivo.
+        let mut app = App::new(None);
+        app.add_image(image::RgbaImage::new(5, 5));
+        app.open_path(proj.clone());
+        assert_eq!((app.doc.objects.len(), app.dirty, app.path.clone()), (2, false, Some(proj.clone())), "{}", app.status);
+        assert!(app.doc.export() == want);
+        app.add_image(image::RgbaImage::new(5, 5));
+        app.undo();
+        assert_eq!(app.path, Some(proj), "deshacer dentro del proyecto lo conserva");
+        app.undo();
+        assert_eq!((app.doc.w, app.path.clone()), (5, None), "deshacer hasta el lienzo anterior no debe pisar el proyecto");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// El explorador pega una copia: ni con el lienzo vacío queda ligado al archivo original.
+    #[test]
+    fn browser_pastes_a_copy_without_linking_the_file() {
+        let dir = std::env::temp_dir().join(format!("powerimage-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("original.png");
+        image::RgbaImage::from_pixel(40, 30, image::Rgba([0, 0, 255, 255])).save(&file).unwrap();
+        let mut app = App::new(None);
+        app.paste_file(&file);
+        assert_eq!((app.doc.objects.len(), app.doc.w, app.doc.h), (1, 40, 30));
+        assert!(app.path.is_none(), "guardar pisaría el original");
+        // Un archivo abierto y después borrado del lienzo tampoco deja su ruta.
+        let mut app = App::new(None);
+        app.open_path(file.clone());
+        assert!(app.path.is_some());
+        app.delete_selected();
+        app.paste_file(&file);
+        assert!(app.path.is_none(), "quedó la ruta del archivo anterior");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6485,8 +6665,8 @@ mod side_scroll {
         for _ in 0..4 {
             frame(&mut app, vec![]);
         }
-        // Quinto botón de la barra: 36 px cada uno y 4 de separación.
-        let shown = click(&mut app, Pos2::new(4.0 * 40.0 + 26.0, 24.0));
+        // Séptimo botón de la barra: 36 px cada uno y 4 de separación.
+        let shown = click(&mut app, Pos2::new(6.0 * 40.0 + 26.0, 24.0));
         let field = shown.iter().find(|(_, t)| t.contains("321")).unwrap_or_else(|| panic!("no abrió: {shown:?}")).0;
         assert!(shown.iter().any(|(_, t)| t == "Guardar copia…"), "{shown:?}");
         let shown = click(&mut app, field + Vec2::new(6.0, 6.0));

@@ -356,6 +356,8 @@ pub struct Object {
 
 #[derive(Clone)]
 pub struct Doc {
+    /// Cambia con cada lienzo nuevo; las versiones de deshacer conservan el suyo.
+    pub uid: u64,
     pub w: u32,
     pub h: u32,
     pub objects: Vec<Object>,
@@ -368,6 +370,7 @@ pub struct Doc {
 impl Default for Doc {
     fn default() -> Self {
         Self {
+            uid: next_id(),
             w: 100,
             h: 100,
             objects: vec![],
