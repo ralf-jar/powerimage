@@ -416,10 +416,6 @@ impl App {
 
     /// Cambiar a una herramienta de dibujo suelta lo seleccionado, para dibujar encima sin agarrarlo.
     fn set_tool(&mut self, t: Tool) {
-        if t == Tool::Crop && self.selected_obj().is_some_and(|o| o.rotation != 0.0) {
-            self.status = "Para recortar, deja el ángulo del objeto en 0°".into();
-            return;
-        }
         self.erase_pick = false;
         if t != Tool::Select {
             self.group.clear();
@@ -445,7 +441,8 @@ impl App {
         }
     }
 
-    /// El recuadro de recorte arranca del tamaño completo del objeto elegido.
+    /// El recuadro de recorte arranca del tamaño completo del objeto elegido. Va en el marco del
+    /// objeto sin girar (como `bounds`); en pantalla se dibuja girado con él.
     fn reset_crop(&mut self) {
         self.crop = self.selected_obj().map(|o| o.bounds());
     }
@@ -461,6 +458,17 @@ impl App {
         }
     }
 
+    /// Giro del recuadro de recorte en pantalla: centro y ángulo del objeto elegido.
+    fn crop_turn(&self) -> (Pos2, f32) {
+        self.selected_obj().map_or((Pos2::ZERO, 0.0), |o| (self.to_screen(o.bounds().center()), o.rotation))
+    }
+
+    /// Punto del lienzo en el marco sin girar del objeto elegido.
+    fn crop_local(&self, p: Pos2) -> Pos2 {
+        self.selected_obj().map_or(p, |o| o.to_local(p))
+    }
+
+    /// Manijas del recorte en pantalla, sin girar (ver `crop_turn`).
     fn crop_handle_rects(&self) -> Vec<(usize, Rect)> {
         let Some(c) = self.crop else { return vec![] };
         let s = self.rect_to_screen(c);
@@ -1206,6 +1214,9 @@ impl App {
             Pos2::new(rect.min.x + x0 as f32 / sx, rect.min.y + y0 as f32 / sy),
             Pos2::new(rect.min.x + x1 as f32 / sx, rect.min.y + y1 as f32 / sy),
         );
+        // Ahora gira alrededor de su nuevo centro: se corre para que lo que queda no se mueva.
+        let center = new_rect.center();
+        let new_rect = new_rect.translate(doc::rotate_point(center, o.bounds().center(), o.rotation) - center);
         self.snapshot();
         if let Some(o) = self.obj_mut(id) {
             o.kind = Kind::Image {
@@ -1923,58 +1934,43 @@ impl App {
             }
         }
 
-        // Recorte: oscurece lo que se va a quitar.
+        // Recorte: oscurece lo que se va a quitar. Se calcula sin girar y se dibuja girado con el objeto.
         if let (Some(c), Some(ob)) = (self.crop, self.selected_obj().map(|o| o.bounds())) {
             let cr = self.rect_to_screen(c);
             let or = self.rect_to_screen(ob);
-            let shade = Color32::from_black_alpha(150);
-            painter.rect_filled(
+            let (pivot, angle) = self.crop_turn();
+            let turn = |p: Pos2| doc::rotate_point(p, pivot, angle);
+            let corners = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].map(turn);
+            let pointer = pointer.map(|p| doc::rotate_point(p, pivot, -angle));
+            // Malla sin suavizado: las franjas vecinas no dejan ver una línea entre ellas.
+            let mut shade = egui::Mesh::default();
+            for r in [
                 Rect::from_min_max(or.min, Pos2::new(or.max.x, cr.min.y)),
-                0.0,
-                shade,
-            );
-            painter.rect_filled(
                 Rect::from_min_max(Pos2::new(or.min.x, cr.max.y), or.max),
-                0.0,
-                shade,
-            );
-            painter.rect_filled(
                 Rect::from_min_max(Pos2::new(or.min.x, cr.min.y), Pos2::new(cr.min.x, cr.max.y)),
-                0.0,
-                shade,
-            );
-            painter.rect_filled(
                 Rect::from_min_max(Pos2::new(cr.max.x, cr.min.y), Pos2::new(or.max.x, cr.max.y)),
-                0.0,
-                shade,
-            );
+            ] {
+                let i = shade.vertices.len() as u32;
+                corners(r).into_iter().for_each(|p| shade.colored_vertex(p, Color32::from_black_alpha(150)));
+                shade.add_triangle(i, i + 1, i + 2);
+                shade.add_triangle(i, i + 2, i + 3);
+            }
+            painter.add(shade);
             let thirds = Stroke::new(1.0, Color32::from_white_alpha(60));
             for k in 1..3 {
-                let f = k as f32 / 3.0;
-                painter.line_segment(
-                    [
-                        Pos2::new(cr.min.x + cr.width() * f, cr.min.y),
-                        Pos2::new(cr.min.x + cr.width() * f, cr.max.y),
-                    ],
-                    thirds,
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(cr.min.x, cr.min.y + cr.height() * f),
-                        Pos2::new(cr.max.x, cr.min.y + cr.height() * f),
-                    ],
-                    thirds,
-                );
+                let at = cr.min + cr.size() * (k as f32 / 3.0);
+                painter.line_segment([Pos2::new(at.x, cr.min.y), Pos2::new(at.x, cr.max.y)].map(turn), thirds);
+                painter.line_segment([Pos2::new(cr.min.x, at.y), Pos2::new(cr.max.x, at.y)].map(turn), thirds);
             }
-            painter.rect_stroke(
-                cr,
-                0.0,
-                Stroke::new(1.5, pal.accent()),
-                egui::StrokeKind::Outside,
-            );
+            painter.add(egui::Shape::closed_line(corners(cr.expand(0.75)).to_vec(), Stroke::new(1.5, pal.accent())));
+            let (label_at, anchor) = if angle == 0.0 {
+                (cr.left_top(), egui::Align2::LEFT_BOTTOM)
+            } else {
+                (Rect::from_points(&corners(cr)).center_top(), egui::Align2::CENTER_BOTTOM)
+            };
             painter.text(
-                cr.left_top() + Vec2::new(0.0, -6.0),
-                egui::Align2::LEFT_BOTTOM,
+                label_at + Vec2::new(0.0, if angle == 0.0 { -6.0 } else { -12.0 }),
+                anchor,
                 format!(
                     "{} × {}",
                     c.width().round() as u32,
@@ -1987,19 +1983,22 @@ impl App {
             for (i, r) in self.crop_handle_rects() {
                 let hot = pointer.is_some_and(|p| r.expand(4.0).contains(p))
                     || matches!(self.drag, Some(Drag::CropHandle { handle }) if handle == i);
-                painter.rect_filled(r, 3.0, if hot { pal.accent() } else { pal.fg() });
-                painter.rect_stroke(
-                    r,
-                    3.0,
-                    Stroke::new(1.5, pal.accent()),
-                    egui::StrokeKind::Inside,
-                );
+                let fill = if hot { pal.accent() } else { pal.fg() };
+                let edge = Stroke::new(1.5, pal.accent());
+                if angle == 0.0 {
+                    painter.rect_filled(r, 3.0, fill);
+                    painter.rect_stroke(r, 3.0, edge, egui::StrokeKind::Inside);
+                } else {
+                    painter.add(egui::Shape::convex_polygon(corners(r.shrink(0.75)).to_vec(), fill, edge));
+                }
                 if hot {
                     on_handle = true;
-                    ctx.set_cursor_icon(match i {
-                        1 | 5 => egui::CursorIcon::ResizeVertical,
-                        3 | 7 => egui::CursorIcon::ResizeHorizontal,
-                        0 | 4 => egui::CursorIcon::ResizeNwSe,
+                    // Hacia dónde jala la manija ya girada, en pasos de 45° (0 = derecha).
+                    let dir = (i as f32 - 3.0 + angle / 45.0).round() as i32;
+                    ctx.set_cursor_icon(match dir.rem_euclid(4) {
+                        0 => egui::CursorIcon::ResizeHorizontal,
+                        1 => egui::CursorIcon::ResizeNwSe,
+                        2 => egui::CursorIcon::ResizeVertical,
                         _ => egui::CursorIcon::ResizeNeSw,
                     });
                 }
@@ -2155,7 +2154,7 @@ impl App {
         let now = self.now;
         let double = now - self.last_press.0 < 0.4 && self.last_press.1.distance(ps) < 8.0;
         self.last_press = (now, ps);
-        if self.tool == Tool::Crop && double && self.crop.is_some_and(|c| c.contains(p)) {
+        if self.tool == Tool::Crop && double && self.crop.is_some_and(|c| c.contains(self.crop_local(p))) {
             self.apply_crop();
             return;
         }
@@ -2259,14 +2258,17 @@ impl App {
                 self.doc.objects.push(o);
             }
             Tool::Crop => {
+                let (pivot, angle) = self.crop_turn();
+                let local = self.crop_local(p);
+                let ps = doc::rotate_point(ps, pivot, -angle);
                 if let Some((h, _)) = self
                     .crop_handle_rects()
                     .into_iter()
                     .find(|(_, r)| r.expand(4.0).contains(ps))
                 {
                     self.drag = Some(Drag::CropHandle { handle: h });
-                } else if self.crop.is_some_and(|c| c.contains(p)) {
-                    self.drag = Some(Drag::CropMove { last: p });
+                } else if self.crop.is_some_and(|c| c.contains(local)) {
+                    self.drag = Some(Drag::CropMove { last: local });
                 } else if self.selected.is_none() && hit.is_some() {
                     self.selected = hit;
                     self.reset_crop();
@@ -2299,6 +2301,7 @@ impl App {
 
     fn drag_to(&mut self, ps: Pos2, shift: bool) {
         let p = self.to_canvas(ps);
+        let local = self.crop_local(p);
         let zoom = self.zoom;
         match self.drag.as_mut() {
             Some(Drag::Draw { id, .. }) => {
@@ -2549,7 +2552,7 @@ impl App {
                 // Se pega a la rejilla de pixeles de la imagen original.
                 let px = self.source_px();
                 let snap = |v: f32, o: f32, step: f32| o + ((v - o) / step).round() * step;
-                let (x, y) = (snap(p.x, b.min.x, px.x), snap(p.y, b.min.y, px.y));
+                let (x, y) = (snap(local.x, b.min.x, px.x), snap(local.y, b.min.y, px.y));
                 let (fx, fy) = HANDLES[h];
                 if fx == 0.0 {
                     c.min.x = x.clamp(b.min.x, c.max.x - px.x);
@@ -2567,7 +2570,7 @@ impl App {
                 self.crop = Some(c);
             }
             Some(Drag::CropMove { last }) => {
-                let d = p - *last;
+                let d = local - *last;
                 if d != Vec2::ZERO {
                     *last += d;
                     if let (Some(c), Some(b)) = (self.crop, self.selected_obj().map(|o| o.bounds()))
@@ -5109,6 +5112,52 @@ mod tests {
             panic!()
         };
         assert_eq!(src.dimensions(), (400, 300));
+    }
+
+    /// Girada, se recorta igual: las manijas siguen a la imagen y lo que queda no se mueve.
+    #[test]
+    fn crop_works_on_rotated_image() {
+        for angle in [90.0, -33.71] {
+            let mut app = App::new(None);
+            app.view_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
+            app.add_image(image::RgbaImage::from_pixel(400, 400, image::Rgba([255, 255, 255, 255])));
+            // Izquierda roja, derecha azul.
+            app.add_image(image::RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 100 { [255, 0, 0, 255] } else { [0, 0, 255, 255] })));
+            let id = app.doc.objects[1].id;
+            app.obj_mut(id).unwrap().rotation = angle;
+            app.zoom = 1.0;
+            app.pan = Vec2::ZERO;
+            app.selected = Some(id);
+            app.set_tool(Tool::Crop);
+            assert_eq!(app.crop, Some(app.obj(id).unwrap().bounds()), "{}", app.status);
+            let before = app.doc.export();
+            // Orilla derecha (100..300 sin girar) metida hasta la mitad, siguiendo el giro.
+            let center = Pos2::new(200.0, 200.0);
+            let at = |app: &App, x: f32| app.to_screen(doc::rotate_point(Pos2::new(x, 200.0), center, angle));
+            let sel = app.selected_obj().cloned();
+            app.press(at(&app, 300.0), false, false, &sel);
+            app.drag_to(at(&app, 200.0), false);
+            app.release();
+            // El recuadro ya chico se mueve por dentro y regresa a la orilla.
+            app.press(at(&app, 150.0), false, false, &sel);
+            app.drag_to(at(&app, 180.0), false);
+            assert!((app.crop.unwrap().min.x - 130.0).abs() < 0.1, "{:?}", app.crop);
+            app.drag_to(at(&app, 100.0), false);
+            app.release();
+            app.apply_crop();
+            let o = app.obj(id).unwrap();
+            let Kind::Image { src, .. } = &o.kind else { panic!() };
+            assert_eq!((src.dimensions(), o.rotation), ((100, 100), angle));
+            assert!(src.pixels().all(|p| p.0 == [255, 0, 0, 255]), "quedó la mitad roja");
+            let after = app.doc.export();
+            for x in [110.0, 150.0, 190.0] {
+                let p = doc::rotate_point(Pos2::new(x, 200.0), center, angle);
+                let (x, y) = (p.x as u32, p.y as u32);
+                assert_eq!(after.get_pixel(x, y), before.get_pixel(x, y), "a {angle}° se movió");
+            }
+            let gone = doc::rotate_point(Pos2::new(250.0, 200.0), center, angle);
+            assert_eq!(after.get_pixel(gone.x as u32, gone.y as u32).0, [255, 255, 255, 255]);
+        }
     }
 
     #[test]
