@@ -14,11 +14,13 @@ pub struct Settings {
     pub browse_dir: Option<PathBuf>,
     /// Pixeles por pulgada para el tamaño de impresión (cm) y el PDF.
     pub dpi: f32,
+    /// Peso máximo de «Guardar copia con peso máximo», en KB de 1000 bytes.
+    pub max_kb: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { watermarks: vec![], marks: vec![], fonts: vec![], browse_dir: None, dpi: 300.0 }
+        Self { watermarks: vec![], marks: vec![], fonts: vec![], browse_dir: None, dpi: 300.0, max_kb: 500 }
     }
 }
 
@@ -68,6 +70,9 @@ impl Settings {
         if let Some(d) = v["dpi"].as_f64() {
             s.dpi = (d as f32).clamp(10.0, 2400.0);
         }
+        if let Some(k) = v["max_kb"].as_u64() {
+            s.max_kb = k.clamp(1, 100_000) as u32;
+        }
         if migrated {
             s.save();
         }
@@ -81,6 +86,7 @@ impl Settings {
             "fonts": self.fonts,
             "browse_dir": self.browse_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "dpi": self.dpi,
+            "max_kb": self.max_kb,
         });
         let _ = std::fs::create_dir_all(dir());
         // Archivo temporal + rename: nunca queda a medias.

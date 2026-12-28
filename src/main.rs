@@ -1,6 +1,7 @@
 mod browser;
 mod clip;
 mod doc;
+mod fit_size;
 mod icons;
 mod marks;
 mod pdf;
@@ -1101,6 +1102,55 @@ impl App {
                         p.set_extension("png");
                     }
                     app.save_to(p);
+                }
+            },
+        );
+    }
+
+    /// Copia PNG o JPEG que no pasa del peso máximo, reducida solo lo necesario. No cambia el lienzo
+    /// ni el archivo abierto. Todo corre en el hilo del diálogo: codificar varias veces tarda.
+    fn save_under_limit(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let kb = self.settings.max_kb;
+        let max = kb as usize * 1000;
+        let img = self.doc.export();
+        let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "imagen".into());
+        let dir = self.path.as_ref().and_then(|p| p.parent()).filter(|d| d.is_dir()).map(|d| d.to_path_buf()).or_else(|| user_dir("PICTURES"));
+        self.status = format!("Preparando copia de máximo {kb} KB…");
+        self.run_dialog(
+            ctx,
+            move || -> Option<Result<String, String>> {
+                let format = fit_size::suggest(&img, max);
+                let filters = [("PNG", &["png"][..]), ("JPEG", &["jpg", "jpeg"][..])];
+                let mut d = rfd::AsyncFileDialog::new().set_file_name(format!("{stem}-{kb}kb.{}", format.ext()));
+                // Primero el formato sugerido: es el que queda elegido en el diálogo.
+                let first = (format == fit_size::Format::Jpeg) as usize;
+                for (name, exts) in [filters[first], filters[1 - first]] {
+                    d = d.add_filter(name, exts);
+                }
+                if let Some(dir) = dir {
+                    d = d.set_directory(dir);
+                }
+                let mut p = pollster::block_on(d.save_file())?.path().to_path_buf();
+                let format = fit_size::Format::from_path(&p).unwrap_or_else(|| {
+                    let mut name = p.as_os_str().to_owned();
+                    name.push(format!(".{}", format.ext()));
+                    p = name.into();
+                    format
+                });
+                Some(fit_size::fit(&img, format, max).and_then(|f| {
+                    fit_size::write(&p, &f.bytes)?;
+                    let kb = f.bytes.len().div_ceil(1000);
+                    Ok(format!("Copia de {}×{} px y {kb} KB: {}", f.w, f.h, p.display()))
+                }))
+            },
+            |app, res| {
+                app.status = match res {
+                    Some(Ok(s)) => s,
+                    Some(Err(e)) => format!("No se pudo guardar la copia: {e}"),
+                    None => String::new(),
                 }
             },
         );
@@ -2809,6 +2859,24 @@ impl App {
                     act = Some(name);
                 }
             }
+            let shrink = icons.button(ui, "shrink", false, true, "Guardar copia con peso máximo (KB)", &pal);
+            egui::Popup::menu(&shrink).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Peso máximo");
+                    let r = ui.add(egui::DragValue::new(&mut self.settings.max_kb).range(1..=100_000).speed(5.0).suffix(" KB"));
+                    if r.drag_stopped() || r.lost_focus() {
+                        self.settings.save();
+                    }
+                });
+                if ui
+                    .button("Guardar copia…")
+                    .on_hover_text("Reduce la imagen solo lo necesario para no pasar de ese peso. El lienzo y el archivo abierto no cambian.")
+                    .clicked()
+                {
+                    act = Some("shrink");
+                    ui.close();
+                }
+            });
             ui.add_space(16.0);
             if icons
                 .button(
@@ -2898,6 +2966,7 @@ impl App {
             }),
             Some("save") => self.save(ui.ctx(), false),
             Some("pdf") => self.export_pdf(ui.ctx()),
+            Some("shrink") => self.save_under_limit(ui.ctx()),
             Some("paste") => self.start_paste(ui.ctx()),
             Some("copy") => self.copy(),
             Some("watermarks") => self.show_watermarks = !self.show_watermarks,
@@ -6375,6 +6444,53 @@ mod side_scroll {
         frame(&mut app, vec![egui::Event::PointerMoved(on_text + Vec2::new(0.0, 20.0))]);
         frame(&mut app, vec![press(on_text + Vec2::new(0.0, 20.0), false)]);
         assert_eq!(app.obj(tid).unwrap().bounds().center().x, 500.0);
+    }
+
+    /// El botón de peso máximo abre su menú con el valor guardado, y sigue abierto al tocar el campo.
+    #[test]
+    fn weight_limit_menu_opens_from_topbar() {
+        fn all(s: &egui::Shape, out: &mut Vec<(Pos2, String)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|x| all(x, out)),
+                egui::Shape::Text(t) => out.push((t.pos, t.galley.text().to_string())),
+                _ => {}
+            }
+        }
+        let mut app = App::new(None);
+        app.settings.max_kb = 321;
+        app.add_image(image::RgbaImage::from_pixel(200, 100, image::Rgba([200, 200, 200, 255])));
+        let ctx = egui::Context::default();
+        theme::install_font(&ctx);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 800.0))), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                if app.icons.is_none() {
+                    app.icons = Some(icons::Icons::load(ui.ctx()));
+                }
+                app.panels(ui);
+            });
+            out.textures_delta.clear();
+            let mut found = vec![];
+            out.shapes.iter().for_each(|s| all(&s.shape, &mut found));
+            found
+        };
+        let click = |app: &mut App, pos: Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            frame(app, vec![]);
+            frame(app, vec![])
+        };
+        for _ in 0..4 {
+            frame(&mut app, vec![]);
+        }
+        // Quinto botón de la barra: 36 px cada uno y 4 de separación.
+        let shown = click(&mut app, Pos2::new(4.0 * 40.0 + 26.0, 24.0));
+        let field = shown.iter().find(|(_, t)| t.contains("321")).unwrap_or_else(|| panic!("no abrió: {shown:?}")).0;
+        assert!(shown.iter().any(|(_, t)| t == "Guardar copia…"), "{shown:?}");
+        let shown = click(&mut app, field + Vec2::new(6.0, 6.0));
+        assert!(shown.iter().any(|(_, t)| t == "Guardar copia…"), "se cerró al editar: {shown:?}");
     }
 
     /// El área del lienzo no cambia al seleccionar un texto, aunque algún control del panel
