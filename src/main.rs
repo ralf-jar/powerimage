@@ -254,7 +254,7 @@ struct App {
     dialog: Option<mpsc::Receiver<DialogDone>>,
     /// Escalado con IA en curso: objeto + resultado.
     upscaling: Option<(u64, mpsc::Receiver<Result<image::RgbaImage, String>>)>,
-    upscale_factor: u32,
+    upscale_factor: f32,
     settings: settings::Settings,
     show_watermarks: bool,
     /// Modo visor: al abrir una imagen directamente, solo la barra de arriba (Editar + zoom).
@@ -333,7 +333,7 @@ impl App {
             obj_clip: None,
             dialog: None,
             upscaling: None,
-            upscale_factor: 2,
+            upscale_factor: 1.5,
             settings: settings::Settings::load(),
             show_watermarks: false,
             viewer: false,
@@ -986,7 +986,7 @@ impl App {
 
     /// Copia la imagen completa.
     /// Escala la imagen elegida con Real-ESRGAN (el mismo programa y modelo que la acción
-    /// "Escalar imagen con IA" de Thunar): x4 y, si se pidió x2, reducida a la mitad.
+    /// "Escalar imagen con IA" de Thunar): siempre x4 y, si se pidió menos, reducida.
     fn start_upscale(&mut self, ctx: &egui::Context) {
         if self.upscaling.is_some() {
             return;
@@ -1019,8 +1019,9 @@ impl App {
                 let result = if status.success() { image::open(&out).map(|i| i.to_rgba8()).map_err(|e| e.to_string()) } else { Err("Real-ESRGAN falló".into()) };
                 let _ = std::fs::remove_dir_all(&dir);
                 let x4 = result?;
-                Ok(if factor == 2 {
-                    image::imageops::resize(&x4, src.width() * 2, src.height() * 2, image::imageops::FilterType::Lanczos3)
+                Ok(if factor < 4.0 {
+                    let scaled = |v: u32| (v as f32 * factor).round() as u32;
+                    image::imageops::resize(&x4, scaled(src.width()), scaled(src.height()), image::imageops::FilterType::Lanczos3)
                 } else {
                     x4
                 })
@@ -4713,7 +4714,7 @@ impl App {
                             self.start_upscale(ui.ctx());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            icons::segmented(ui, &mut self.upscale_factor, &[(2, "x2"), (4, "x4")], &pal);
+                            icons::segmented(ui, &mut self.upscale_factor, &[(1.5, "x1.5"), (2.0, "x2"), (4.0, "x4")], &pal);
                         });
                     }
                 });
@@ -5717,7 +5718,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_upscale_doubles_resolution() {
+    fn ai_upscale_defaults_to_one_and_a_half() {
         if std::process::Command::new("realesrgan-ncnn-vulkan").arg("-h").output().is_err() {
             return;
         }
@@ -5738,7 +5739,7 @@ mod tests {
         }
         assert!(app.upscaling.is_none(), "{}", app.status);
         let Kind::Image { src, rect } = &app.doc.objects[0].kind else { panic!() };
-        assert_eq!(src.dimensions(), (128, 128), "{}", app.status);
+        assert_eq!(src.dimensions(), (96, 96), "{}", app.status);
         assert_eq!(*rect, rect_before, "en el lienzo ocupa lo mismo");
         if let Ok(out) = std::env::var("OUT") {
             src.save(out).unwrap();
